@@ -278,6 +278,8 @@ int32_t camera_io_init(struct camera_io_master *io_master_info)
 				io_master_info->qup_client->i2c_client->adapter->dev.parent);
 			if (rc < 0) {
 				CAM_ERR(CAM_SENSOR_IO, "Failed to get sync rc: %d", rc);
+				pm_runtime_put_noidle(
+					io_master_info->qup_client->i2c_client->adapter->dev.parent);
 				return -EINVAL;
 			}
 		}

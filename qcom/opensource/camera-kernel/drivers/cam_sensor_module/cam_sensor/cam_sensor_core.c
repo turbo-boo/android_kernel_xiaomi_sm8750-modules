@@ -1533,7 +1533,9 @@ int32_t cam_sensor_driver_cmd(struct cam_sensor_ctrl_t *s_ctrl,
 				CAM_ERR(CAM_SENSOR, "%s: cannot read data: %d",
 					s_ctrl->sensor_name, rc);
 				delete_request(&s_ctrl->i2c_data.read_settings);
-				return -EINVAL;
+				rc = -EINVAL;
+				cam_sensor_power_down(s_ctrl);
+				goto free_power_settings;
 			}
 			rc = delete_request(
 				&s_ctrl->i2c_data.read_settings);
@@ -1541,7 +1543,8 @@ int32_t cam_sensor_driver_cmd(struct cam_sensor_ctrl_t *s_ctrl,
 				CAM_ERR(CAM_SENSOR,
 					"%s: Fail in deleting the read settings",
 					s_ctrl->sensor_name);
-				return -EINVAL;
+				cam_sensor_power_down(s_ctrl);
+				goto free_power_settings;
 			}
 		}
 		/* xiaomi update probe read */
@@ -1630,7 +1633,7 @@ int32_t cam_sensor_driver_cmd(struct cam_sensor_ctrl_t *s_ctrl,
 			sizeof(struct cam_sensor_acquire_dev))) {
 			CAM_ERR(CAM_SENSOR, "Failed Copy to User");
 			rc = -EFAULT;
-			goto release_mutex;
+			goto release_device_hdl;
 		}
 
 		lock_power_sync_mutex(s_ctrl->io_master_info.cci_client, s_ctrl->cci_i2c_master);// xiaomi add
@@ -1643,7 +1646,7 @@ int32_t cam_sensor_driver_cmd(struct cam_sensor_ctrl_t *s_ctrl,
 				s_ctrl->sensordata->slave_info.sensor_id,
 				s_ctrl->sensordata->slave_info.sensor_slave_addr
 				);
-			goto release_mutex;
+			goto release_device_hdl;
 		}
 
 		s_ctrl->sensor_state = CAM_SENSOR_ACQUIRE;
@@ -1951,6 +1954,12 @@ release_mutex:
 	mutex_unlock(&(s_ctrl->read_buf_lock));
 	mutex_unlock(&(s_ctrl->cam_sensor_mutex));
 	return rc;
+
+release_device_hdl:
+	cam_destroy_device_hdl(s_ctrl->bridge_intf.device_hdl);
+	s_ctrl->bridge_intf.device_hdl = -1;
+	s_ctrl->bridge_intf.session_hdl = -1;
+	goto release_mutex;
 
 free_power_settings:
 	CAM_MEM_FREE(power_info->power_setting);
