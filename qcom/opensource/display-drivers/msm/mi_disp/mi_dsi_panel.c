@@ -1833,6 +1833,9 @@ int mi_dsi_panel_set_nolp_locked(struct dsi_panel *panel)
 		if (!panel->mi_cfg.disable_ic_dimming) {
 			mi_dsi_panel_tigger_dimming_delayed_work(panel);
 		}
+	} else if (mi_is_o3_panel_id(panel->mi_cfg.mi_panel_id)) {
+		/* second O3 panel: only the NOLP 0x51 entry is defined */
+		update_bl = panel->mi_cfg.last_bl_level;
 	}
 	mi_dsi_update_51_mipi_cmd(panel, DSI_CMD_SET_NOLP, update_bl);
 

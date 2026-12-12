@@ -5499,6 +5499,10 @@ int dsi_panel_set_nolp(struct dsi_panel *panel)
 		rc = mi_dsi_panel_set_nolp_locked(panel);
 		break;
 	default:
+		if (mi_is_o3_panel_id(panel->mi_cfg.mi_panel_id)) {
+			rc = mi_dsi_panel_set_nolp_locked(panel);
+			break;
+		}
 		rc = dsi_panel_tx_cmd_set(panel, DSI_CMD_SET_NOLP, false);
 		break;
 	}

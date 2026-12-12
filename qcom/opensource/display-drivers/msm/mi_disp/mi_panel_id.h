@@ -21,6 +21,7 @@
 
 #define O2_42_02_0A_PANEL_ID   0x00004F320042020A
 #define O3_42_0D_0A_PANEL_ID   0x00004F3300420D0A
+#define O3_36_02_0B_PANEL_ID   0x00004F330036020B
 
 /* PA: Primary display, First selection screen
  * PB: Primary display, Second selection screen
@@ -77,6 +78,12 @@ static inline enum mi_project_panel_id mi_get_panel_id(u64 mi_panel_id)
 	default:
 		return PANEL_ID_INVALID;
 	}
+}
+
+static inline bool mi_is_o3_panel_id(u64 mi_panel_id)
+{
+	return mi_panel_id == O3_42_0D_0A_PANEL_ID ||
+		mi_panel_id == O3_36_02_0B_PANEL_ID;
 }
 
 static inline const char *mi_get_panel_id_name(u64 mi_panel_id)
