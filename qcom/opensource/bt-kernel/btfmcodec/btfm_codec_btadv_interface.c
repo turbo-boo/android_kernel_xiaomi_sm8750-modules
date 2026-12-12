@@ -169,9 +169,9 @@ int btfmcodec_initiate_hwep_configuration(struct btfmcodec_char_device *btfmcode
 	uint8_t *status = &btfmcodec_dev->status[BTM_PKT_TYPE_HWEP_CONFIG];
 	int ret;
 
+	*status = BTM_WAITING_RSP;
 	schedule_work(&btfmcodec_dev->wq_hwep_configure);
 
-	*status = BTM_WAITING_RSP;
 	ret = wait_event_interruptible_timeout(*rsp_wait_q,
 		*status != BTM_WAITING_RSP,
 		msecs_to_jiffies(BTM_MASTER_CONFIG_RSP_TIMEOUT));
@@ -341,12 +341,10 @@ void btfmcodec_wq_prepare_bearer(struct work_struct *work)
 	struct btfmcodec_char_device *btfmcodec_dev = container_of(work,
 						struct btfmcodec_char_device,
 						wq_prepare_bearer);
-	int transport = btfmcodec_dequeue_transport(btfmcodec_dev);
+	int transport;
 
-	BTFMCODEC_INFO("%s new transport:%d", __func__, transport);
-
-	if (transport == 0xFF)
-		BTFMCODEC_ERR("invalid transport");
-	else
+	while ((transport = btfmcodec_dequeue_transport(btfmcodec_dev)) != 0xFF) {
+		BTFMCODEC_INFO("%s new transport:%d", __func__, transport);
 		btfmcodec_prepare_bearer(btfmcodec_dev, transport);
+	}
 }

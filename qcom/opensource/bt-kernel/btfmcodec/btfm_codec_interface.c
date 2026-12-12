@@ -283,6 +283,7 @@ void btfmcodec_wq_hwep_shutdown(struct work_struct *work)
 	/* Just check if first Rx has to be closed first or
 	 * any order should be ok.
 	 */
+	mutex_lock(&btfmcodec->config_lock);
 	list_for_each_entry_safe(hwep_configs, tmp, head, dai_list) {
 		BTFMCODEC_INFO("shuting down dai id:%d", hwep_configs->stream_id);
 		ret = btfmcodec_hwep_shutdown(btfmcodec, hwep_configs->stream_id, true);
@@ -292,6 +293,7 @@ void btfmcodec_wq_hwep_shutdown(struct work_struct *work)
 			break;
 		}
 	}
+	mutex_unlock(&btfmcodec->config_lock);
 
 	if (ret < 0)
 		btfmcodec_dev->status[idx] = BTM_FAIL_RESP_RECV;
@@ -307,14 +309,17 @@ static int btfmcodec_delete_configs(struct btfmcodec_data *btfmcodec, uint8_t id
 	struct hwep_configurations *hwep_configs, *tmp;
 	int ret = -1;
 
+	mutex_lock(&btfmcodec->config_lock);
 	list_for_each_entry_safe(hwep_configs, tmp, head, dai_list) {
 		if (hwep_configs->stream_id == id) {
 			BTFMCODEC_INFO("deleting configs with id %d", id);
 			list_del(&hwep_configs->dai_list);
+			kfree(hwep_configs);
 			ret = 1;
 			break;
 		}
 	}
+	mutex_unlock(&btfmcodec->config_lock);
 
 	return ret;
 }
@@ -421,10 +426,12 @@ bool btfmcodec_is_valid_cache_avb(struct btfmcodec_data *btfmcodec)
 	struct hwep_configurations *hwep_configs, *tmp;
 	bool cache_avb = false;
 
+	mutex_lock(&btfmcodec->config_lock);
 	list_for_each_entry_safe(hwep_configs, tmp, head, dai_list) {
 		cache_avb = true;
 		break;
 	}
+	mutex_unlock(&btfmcodec->config_lock);
 
 	return cache_avb;
 }
@@ -434,31 +441,34 @@ static int btfmcodec_check_and_cache_configs(struct btfmcodec_data *btfmcodec,
 				   int id, uint8_t codectype)
 {
 	struct list_head *head = &btfmcodec->config_head;
-	struct hwep_configurations *hwep_configs, *tmp;
+	struct hwep_configurations *new_config, *hwep_configs, *tmp;
 
+	new_config = kzalloc(sizeof(struct hwep_configurations),
+				GFP_KERNEL);
+	if (!new_config) {
+		BTFMCODEC_ERR("failed to allocate memory");
+		return -ENOMEM;
+	}
+
+	new_config->stream_id = id; /* Stream identifier */
+	new_config->sample_rate = sampling_rate;
+	new_config->bit_width = bits_per_second;
+	new_config->codectype = codectype;
+	new_config->direction = direction;
+	new_config->num_channels = num_channels;
+
+	mutex_lock(&btfmcodec->config_lock);
 	list_for_each_entry_safe(hwep_configs, tmp, head, dai_list) {
 		if (hwep_configs->stream_id == id) {
 			BTFMCODEC_WARN("previous entry for %d is already available",
 				id);
 			list_del(&hwep_configs->dai_list);
+			kfree(hwep_configs);
 		}
 	}
 
-	hwep_configs = kzalloc(sizeof(struct hwep_configurations),
-				GFP_KERNEL);
-	if (!hwep_configs) {
-		BTFMCODEC_ERR("failed to allocate memory");
-		return -ENOMEM;
-	}
-
-	hwep_configs->stream_id = id; /* Stream identifier */
-	hwep_configs->sample_rate = sampling_rate;
-	hwep_configs->bit_width = bits_per_second;
-	hwep_configs->codectype = codectype;
-	hwep_configs->direction = direction;
-	hwep_configs->num_channels = num_channels;
-
-	list_add(&hwep_configs->dai_list, head);
+	list_add(&new_config->dai_list, head);
+	mutex_unlock(&btfmcodec->config_lock);
 	BTFMCODEC_INFO("added dai id:%d to list with sampling_rate :%u, direction:%u", id, sampling_rate, direction);
 	return 1;
 }
@@ -571,8 +581,12 @@ static int btfmcodec_configure_dma(struct btfmcodec_data *btfmcodec, uint8_t id)
 	BTFMCODEC_DBG("================================================\n");
 
 	*status = BTM_WAITING_RSP;
-	btfmcodec_dev_enqueue_pkt(btfmcodec_dev, &dma_config_req, (dma_config_req.len +
-				BTM_HEADER_LEN));
+	ret = btfmcodec_dev_enqueue_pkt(btfmcodec_dev, &dma_config_req,
+					(dma_config_req.len + BTM_HEADER_LEN));
+	if (ret < 0) {
+		BTFMCODEC_ERR("failed to enqueue dma config req %d", ret);
+		return ret;
+	}
 
 	ret = wait_event_interruptible_timeout(*rsp_wait_q,
 		(*status) != BTM_WAITING_RSP,
@@ -778,6 +792,10 @@ static int btfmcodec_dai_prepare(struct snd_pcm_substream *substream,
 
 	ret = btfmcodec_check_and_cache_configs(btfmcodec, sampling_rate,
 						direction, id, *codectype);
+	if (ret < 0) {
+		BTFMCODEC_ERR("failed to cache configs for dai id %d", id);
+		return ret;
+	}
 	if (btfmcodec_get_current_transport(state) != IDLE &&
 	    btfmcodec_get_current_transport(state) != BT_Connected) {
 		BTFMCODEC_WARN("cached required info as state is:%s",
@@ -785,6 +803,8 @@ static int btfmcodec_dai_prepare(struct snd_pcm_substream *substream,
 		ret = btfmcodec_notify_usecase_start(btfmcodec, BTADV, (uint8_t)id);
 	} else {
 		ret = btfmcodec_hwep_prepare(btfmcodec, sampling_rate, direction, id, false);
+		if (ret < 0)
+			btfmcodec_delete_configs(btfmcodec, id);
 /*		if (ret >= 0) {
 			btfmcodec_check_and_cache_configs(btfmcodec,  sampling_rate, direction,
 						id, *codectype);
@@ -875,11 +895,12 @@ void btfmcodec_wq_hwep_configure(struct work_struct *work)
 	struct btfmcodec_data *btfmcodec = (struct btfmcodec_data *)btfmcodec_dev->btfmcodec;
 	struct list_head *head = &btfmcodec->config_head;
 	struct hwep_configurations *hwep_configs = NULL, *tmp;
-	int ret;
+	int ret = 0;
 	int idx = BTM_PKT_TYPE_HWEP_CONFIG;
 	uint32_t sample_rate, direction;
 	uint8_t id, bit_width, codectype, num_channels;
 
+	mutex_lock(&btfmcodec->config_lock);
 	list_for_each_entry_safe(hwep_configs, tmp, head, dai_list) {
 		id = hwep_configs->stream_id;
 		sample_rate = hwep_configs->sample_rate;
@@ -920,6 +941,7 @@ void btfmcodec_wq_hwep_configure(struct work_struct *work)
 	} else  {
 		btfmcodec_dev->status[idx] = BTM_RSP_RECV;
 	}
+	mutex_unlock(&btfmcodec->config_lock);
 	wake_up_interruptible(&btfmcodec_dev->rsp_wait_q[idx]);
 }
 static struct snd_soc_dai_ops btfmcodec_dai_ops = {

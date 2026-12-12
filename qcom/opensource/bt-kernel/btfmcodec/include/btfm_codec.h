@@ -105,6 +105,7 @@ struct btfmcodec_data {
 	struct list_head config_head;
 	struct adsp_notifier notifier;
 	struct mutex hwep_drv_lock;
+	struct mutex config_lock;
 };
 
 struct btfmcodec_data *btfm_get_btfmcodec(void);

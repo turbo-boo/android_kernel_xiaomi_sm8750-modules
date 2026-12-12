@@ -754,6 +754,7 @@ static int __init btfmcodec_init(void)
 	spin_lock_init(&btfmcodec_dev->tx_queue_lock);
 	skb_queue_head_init(&btfmcodec_dev->txq);
 	INIT_LIST_HEAD(&btfmcodec->config_head);
+	mutex_init(&btfmcodec->config_lock);
 	for (i = 0; i < BTM_PKT_TYPE_MAX; i++) {
 		init_waitqueue_head(&btfmcodec_dev->rsp_wait_q[i]);
 	}
