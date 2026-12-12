@@ -1322,10 +1322,12 @@ static int syna_dev_resume(struct device *dev)
 			if ((retval < 0) || (status != REPORT_IDENTIFY)) {
 				LOGE("Fail to complete hw reset, retval = %d, status = 0x%x \n", retval, status);
 				/* try to recover the device by a sw reset */
-				if (syna_tcm_reset(tcm->tcm_dev) < 0)
+				retval = syna_tcm_reset(tcm->tcm_dev);
+				if (retval < 0) {
 					LOGE("Fail to do sw reset\n");
-				retval = -EIO;
-				goto exit;
+					goto exit;
+				}
+				LOGI("Device recovered by sw reset\n");
 			}
 			hw_if->ops_enable_irq(hw_if, true);
 		} else {
@@ -1386,7 +1388,12 @@ static int syna_dev_resume(struct device *dev)
 
 exit:
 	tcm->slept_in_early_suspend = false;
-	tcm->pwr_state = PWR_ON;
+	if (retval < 0) {
+		LOGE("Fail to resume device, retval = %d\n", retval);
+		tcm->pwr_state = PWR_OFF;
+	} else {
+		tcm->pwr_state = PWR_ON;
+	}
 	/* enable irq when exit with error*/
 	hw_if->ops_enable_irq(hw_if, true);
 	return retval;

@@ -257,7 +257,7 @@ int get_bms_temp_common(void)
 {
 	struct power_supply *battery;
 	union power_supply_propval prop;
-	int ret;
+	int ret, temp;
 
 	battery = power_supply_get_by_name("battery");
 	if (!battery) {
@@ -271,10 +271,13 @@ int get_bms_temp_common(void)
 	ret = power_supply_get_property(battery, POWER_SUPPLY_PROP_TEMP, &prop);
 	if (ret) {
 		LOG_INFO("can't read battery temp");
-		return -INVAILD_TEMPERATURE;
+		temp = -INVAILD_TEMPERATURE;
+	} else {
+		temp = prop.intval;
 	}
+	power_supply_put(battery);
 
-	return prop.intval;
+	return temp;
 }
 EXPORT_SYMBOL_GPL(get_bms_temp_common);
 
@@ -562,6 +565,7 @@ static void xiaomi_touch_resume_work(struct work_struct *work)
 	xiaomi_touch_data_t *xiaomi_touch_data = container_of(work, xiaomi_touch_data_t, resume_work);
 	s8 touch_id = xiaomi_touch_data->touch_id;
 	xiaomi_touch_driver_param_t *xiaomi_touch_driver_param = get_xiaomi_touch_driver_param(touch_id);
+	int ret = 0;
 #ifdef TOUCH_THP_SUPPORT
 	int value = 0;
 #endif
@@ -578,7 +582,11 @@ static void xiaomi_touch_resume_work(struct work_struct *work)
 	xiaomi_notify_sensorhub_enable(touch_id, false);
 #endif
 	if (xiaomi_touch_driver_param->hardware_operation.ic_resume_suspend) {
-		xiaomi_touch_driver_param->hardware_operation.ic_resume_suspend(true, xiaomi_get_gesture_type(touch_id));
+		ret = xiaomi_touch_driver_param->hardware_operation.ic_resume_suspend(true, xiaomi_get_gesture_type(touch_id));
+		if (ret < 0) {
+			LOG_ERROR("touch id %d resume failed, ret %d", touch_id, ret);
+			return;
+		}
 	}
 #ifdef TOUCH_THP_SUPPORT
 	add_common_data_to_buf(touch_id, SET_CUR_VALUE, Touch_Suspend, 1, &value);
@@ -873,6 +881,7 @@ static int xiaomi_get_charging_status(void)
 	struct power_supply *usb_psy;
 	struct power_supply *dc_psy;
 	union power_supply_propval val;
+	int status = NOT_CHARGING;
 	int rc = 0;
 
 	dc_psy = power_supply_get_by_name("wireless");
@@ -881,7 +890,10 @@ static int xiaomi_get_charging_status(void)
 		if (rc < 0)
 			LOG_ERROR("Couldn't get DC online status, rc=%d\n", rc);
 		else if (val.intval == 1)
-			return CHARGING | WIRELESS_CHARGING;
+			status = CHARGING | WIRELESS_CHARGING;
+		power_supply_put(dc_psy);
+		if (status != NOT_CHARGING)
+			return status;
 	}
 
 	usb_psy = power_supply_get_by_name("usb");
@@ -890,9 +902,10 @@ static int xiaomi_get_charging_status(void)
 		if (rc < 0)
 			LOG_ERROR("Couldn't get usb online status, rc=%d\n", rc);
 		else if (val.intval == 1)
-			return CHARGING | WIRED_CHARGING;
+			status = CHARGING | WIRED_CHARGING;
+		power_supply_put(usb_psy);
 	}
-	return NOT_CHARGING;
+	return status;
 }
 
 static void xiaomi_power_supply_work(struct work_struct *work)
