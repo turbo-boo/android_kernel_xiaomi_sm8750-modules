@@ -664,6 +664,7 @@ static int cs35l43_apply_delta_tuning(struct cs35l43_private *cs35l43)
 {
 	const struct firmware *firmware;
 	struct wm_adsp *dsp = &cs35l43->dsp;
+	int requested;
 	int ret = 0;
 	char filename[NAME_MAX];
 
@@ -671,9 +672,11 @@ static int cs35l43_apply_delta_tuning(struct cs35l43_private *cs35l43)
 	     cs35l43->delta_applied == cs35l43->delta_requested)
 		return 0;
 
-	dev_dbg(cs35l43->dev, "Applying delta file %d\n", cs35l43->delta_requested);
-	if ((cs35l43->delta_requested < 0) || (cs35l43->delta_requested > ARRAY_SIZE(delta_enum_text))) {
-		dev_err(cs35l43->dev, "Applying delta file index %d is illegal\n", cs35l43->delta_requested);
+	requested = cs35l43->delta_requested;
+
+	dev_dbg(cs35l43->dev, "Applying delta file %d\n", requested);
+	if ((requested < 0) || (requested > ARRAY_SIZE(delta_enum_text))) {
+		dev_err(cs35l43->dev, "Applying delta file index %d is illegal\n", requested);
 		return 0;
 	}
 
@@ -681,11 +684,11 @@ static int cs35l43_apply_delta_tuning(struct cs35l43_private *cs35l43)
 		snprintf(filename, NAME_MAX, "%s-%s-delta-%s-spk-prot.bin",
 			 dsp->component->name_prefix,
 			 dsp->part,
-			 delta_enum_text[cs35l43->delta_requested]);
+			 delta_enum_text[requested]);
 	else
 		snprintf(filename, NAME_MAX, "%s-delta-%s-spk-prot.bin",
 			 dsp->part,
-			 delta_enum_text[cs35l43->delta_requested]);
+			 delta_enum_text[requested]);
 
 	ret = request_firmware(&firmware, filename, cs35l43->dev);
 	if (ret != 0) {
@@ -694,12 +697,14 @@ static int cs35l43_apply_delta_tuning(struct cs35l43_private *cs35l43)
 	}
 	mutex_lock(&dsp->cs_dsp.pwr_lock);
 	ret = cs_dsp_load_coeff(&dsp->cs_dsp, firmware, filename);
+	if (!ret)
+		cs35l43->delta_applied = requested;
+	mutex_unlock(&dsp->cs_dsp.pwr_lock);
+	release_firmware(firmware);
+
 	if (ret)
 		dev_err(cs35l43->dev, "Error applying delta file %s: %d\n",
 				filename, ret);
-	else
-		cs35l43->delta_applied = cs35l43->delta_requested;
-	mutex_unlock(&dsp->cs_dsp.pwr_lock);
 
 	return ret;
 }
