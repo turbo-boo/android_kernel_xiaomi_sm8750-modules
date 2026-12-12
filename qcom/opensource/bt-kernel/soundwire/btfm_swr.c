@@ -6,6 +6,7 @@
 
 #include <linux/init.h>
 #include <linux/kernel.h>
+#include <linux/bitops.h>
 #include <linux/module.h>
 #include <linux/of_gpio.h>
 #include <linux/delay.h>
@@ -28,6 +29,8 @@ struct class *btfm_swr_class;
 static int btfm_swr_major;
 struct btfmswr *pbtfmswr;
 static int btfm_num_ports_open;
+static DECLARE_BITMAP(btfm_ports_open, 256);
+static u8 btfm_ports_ch_count[256];
 
 #define BT_CMD_SWR_TEST	0xbfac
 #define SWRS_SCP_STATUS 0x00000044
@@ -158,6 +161,14 @@ int btfm_swr_enable_port(u8 port_num, u8 ch_count, u32 sample_rate, u8 usecase)
 
 	BTFMSWR_INFO("enabling port : %d, with num channels %d\n", port_num, ch_count);
 
+	if (test_bit(port_num, btfm_ports_open) &&
+	    btfm_ports_ch_count[port_num] != ch_count) {
+		BTFMSWR_INFO("channel count changed for port %d, reopening",
+			     port_num);
+		btfm_swr_disable_port(port_num, btfm_ports_ch_count[port_num],
+				      usecase);
+	}
+
 	if (btfm_num_ports_open == 0) {
 		BTFMSWR_INFO("reading SWRS_SCP_STATUS");
 		swr_read(pbtfmswr->swr_slave, pbtfmswr->swr_slave->dev_num,
@@ -181,8 +192,11 @@ int btfm_swr_enable_port(u8 port_num, u8 ch_count, u32 sample_rate, u8 usecase)
 	if (ret < 0)
 		BTFMSWR_ERR("swr_slvdev_datapath_control failed");
 
-	if (ret == 0)
-		btfm_num_ports_open++;
+	if (ret == 0) {
+		btfm_ports_ch_count[port_num] = ch_count;
+		if (!test_and_set_bit(port_num, btfm_ports_open))
+			btfm_num_ports_open++;
+	}
 
 	BTFMSWR_INFO("btfm_num_ports_open: %d", btfm_num_ports_open);
 
@@ -222,8 +236,10 @@ int btfm_swr_disable_port(u8 port_num, u8 ch_count, u8 usecase)
 	if (ret < 0)
 		BTFMSWR_ERR("swr_slvdev_datapath_control failed");
 
-	if (btfm_num_ports_open > 0)
-		btfm_num_ports_open--;
+	if (test_and_clear_bit(port_num, btfm_ports_open)) {
+		if (btfm_num_ports_open > 0)
+			btfm_num_ports_open--;
+	}
 
 	BTFMSWR_INFO("btfm_num_ports_open: %d", btfm_num_ports_open);
 

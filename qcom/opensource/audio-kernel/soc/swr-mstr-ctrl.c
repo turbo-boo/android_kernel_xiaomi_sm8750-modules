@@ -1413,6 +1413,40 @@ static void swrm_disable_ports(struct swr_master *master,
 	}
 }
 
+/* Recompute from port requests so repeated connects and failed
+ * transactions cannot drift master->num_port.
+ */
+static void swrm_update_num_ports(struct swr_master *master)
+{
+	struct swr_mstr_ctrl *swrm = swr_get_ctrl_data(master);
+	struct swr_port_info *port_req;
+	struct swrm_mports *mport;
+	int i, num_port = 0;
+
+	for (i = 0; i < SWR_MSTR_PORT_LEN; i++) {
+		mport = &(swrm->mport_cfg[i]);
+		list_for_each_entry(port_req, &mport->port_req_list, list) {
+			if (port_req->req_ch)
+				num_port++;
+		}
+	}
+
+	master->num_port = num_port;
+}
+
+static u32 swrm_get_mport_rate(struct swrm_mports *mport)
+{
+	struct swr_port_info *port_req;
+	u32 ch_rate = 0;
+
+	list_for_each_entry(port_req, &mport->port_req_list, list) {
+		if (port_req->req_ch)
+			ch_rate += port_req->ch_rate;
+	}
+
+	return ch_rate;
+}
+
 static void swrm_cleanup_disabled_port_reqs(struct swr_master *master)
 {
 	struct swr_port_info *port_req, *next;
@@ -1452,6 +1486,7 @@ static void swrm_cleanup_disabled_port_reqs(struct swr_master *master)
 			master->port_en_mask &= ~i;
 		}
 	}
+	swrm_update_num_ports(master);
 }
 
 static u8 swrm_get_controller_offset1(struct swr_mstr_ctrl *swrm,
@@ -2147,6 +2182,8 @@ static int swrm_connect_port(struct swr_master *master,
 		pm_runtime_get_sync(swrm->dev);
 
 	for (i = 0; i < portinfo->num_port; i++) {
+		u32 ch_rate = portinfo->ch_rate[i];
+
 		ret = swrm_get_master_port(swrm, &mstr_port_id, &mstr_ch_msk,
 						portinfo->port_type[i],
 						portinfo->port_id[i]);
@@ -2158,6 +2195,9 @@ static int swrm_connect_port(struct swr_master *master,
 		}
 
 		mport = &(swrm->mport_cfg[mstr_port_id]);
+		if (swrm_is_fractional_sample_rate(ch_rate))
+			ch_rate = swrm_adjust_sample_rate(ch_rate);
+
 		/* get port req */
 		port_req = swrm_get_port_req(mport, portinfo->port_id[i],
 					portinfo->dev_num);
@@ -2173,15 +2213,14 @@ static int swrm_connect_port(struct swr_master *master,
 						portinfo->dev_num);
 			port_req->dev_num = portinfo->dev_num;
 			port_req->slave_port_id = portinfo->port_id[i];
-			port_req->num_ch = portinfo->num_ch[i];
-			port_req->ch_rate = portinfo->ch_rate[i];
-			port_req->req_ch_rate = portinfo->ch_rate[i];
-			if (swrm_is_fractional_sample_rate(port_req->ch_rate))
-				port_req->ch_rate = swrm_adjust_sample_rate(port_req->ch_rate);
 			port_req->ch_en = 0;
 			port_req->master_port_id = mstr_port_id;
 			list_add(&port_req->list, &mport->port_req_list);
 		}
+
+		port_req->num_ch = portinfo->num_ch[i];
+		port_req->ch_rate = ch_rate;
+		port_req->req_ch_rate = portinfo->ch_rate[i];
 		port_req->req_ch |= portinfo->ch_en[i];
 
 		dev_dbg(&master->dev,
@@ -2196,7 +2235,7 @@ static int swrm_connect_port(struct swr_master *master,
 		master->port_en_mask |= (1 << mstr_port_id);
 		if (swrm->clk_stop_mode0_supp &&
 				swrm->dynamic_port_map_supported) {
-			mport->ch_rate += portinfo->ch_rate[i];
+			mport->ch_rate = swrm_get_mport_rate(mport);
 			swrm_update_bus_clk(swrm);
 		} else {
 			/*
@@ -2206,10 +2245,10 @@ static int swrm_connect_port(struct swr_master *master,
 			 * unified ports and multiple slave port
 			 * channels can attach to same master port
 			 */
-			mport->ch_rate = portinfo->ch_rate[i];
+			mport->ch_rate = port_req->ch_rate;
 		}
 	}
-	master->num_port += portinfo->num_port;
+	swrm_update_num_ports(master);
 	set_bit(ENABLE_PENDING, &swrm->port_req_pending);
 	swr_port_response(master, portinfo->tid);
 	mutex_unlock(&swrm->mlock);
@@ -2232,7 +2271,6 @@ static int swrm_disconnect_port(struct swr_master *master,
 	struct swrm_mports *mport;
 	struct swr_mstr_ctrl *swrm = swr_get_ctrl_data(master);
 	u8 mstr_port_id, mstr_ch_mask;
-	u8 num_port = 0;
 
 	if (!swrm) {
 		dev_err_ratelimited(&master->dev,
@@ -2270,9 +2308,8 @@ static int swrm_disconnect_port(struct swr_master *master,
 		port_req->req_ch &= ~portinfo->ch_en[i];
 		mport->req_ch &= ~mstr_ch_mask;
 		if (swrm->clk_stop_mode0_supp &&
-				swrm->dynamic_port_map_supported &&
-				!mport->req_ch) {
-			mport->ch_rate = 0;
+				swrm->dynamic_port_map_supported) {
+			mport->ch_rate = swrm_get_mport_rate(mport);
 			swrm_update_bus_clk(swrm);
 		} else {
 			if (mport->ch_rate > 0 && mport->req_ch != 0) {
@@ -2280,13 +2317,9 @@ static int swrm_disconnect_port(struct swr_master *master,
 				swrm_update_bus_clk(swrm);
 			}
 		}
-		num_port++;
 	}
 
-	if (master->num_port > num_port)
-		master->num_port -= num_port;
-	else
-		master->num_port = 0;
+	swrm_update_num_ports(master);
 	set_bit(DISABLE_PENDING, &swrm->port_req_pending);
 	swr_port_response(master, portinfo->tid);
 	mutex_unlock(&swrm->mlock);
@@ -2294,6 +2327,7 @@ static int swrm_disconnect_port(struct swr_master *master,
 	return 0;
 
 err:
+	swrm_update_num_ports(master);
 	swr_port_response(master, portinfo->tid);
 	mutex_unlock(&swrm->mlock);
 	return -EINVAL;
