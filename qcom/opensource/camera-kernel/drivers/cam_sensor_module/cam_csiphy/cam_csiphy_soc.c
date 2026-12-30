@@ -245,6 +245,7 @@ int32_t cam_csiphy_enable_hw(struct csiphy_device *csiphy_dev, int32_t index)
 			"[%s] failed to enable platform resources, clk_drv_en=%d, use_hw_client=%d conn_csid_idx=%d, rc=%d",
 			soc_info->dev_name, soc_info->is_clk_drv_en, param->use_hw_client_voting,
 			param->conn_csid_idx, rc);
+		csiphy_dev->ref_count--;
 		goto end;
 	}
 	// xiaomi modify begin
@@ -286,6 +287,7 @@ disable_platform_resource:
 		(soc_info->is_clk_drv_en && param->use_hw_client_voting) ?
 		param->conn_csid_idx : CAM_CLK_SW_CLIENT_IDX,
 		true, true);
+	csiphy_dev->ref_count--;
 end:
 	return rc;
 }

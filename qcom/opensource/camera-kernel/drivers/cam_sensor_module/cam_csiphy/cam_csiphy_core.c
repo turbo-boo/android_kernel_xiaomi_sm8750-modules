@@ -3199,12 +3199,14 @@ int32_t cam_csiphy_core_cfg(void *phy_dev,
 			CAM_ERR(CAM_CSIPHY, "Response poll timed out: status=0x%08x",
 				refgen_status);
 			rc = -ETIMEDOUT;
+			cam_csiphy_disable_hw(csiphy_dev, offset);
 			goto cpas_stop;
 		}
 
 		rc = cam_csiphy_update_lane_selection(csiphy_dev, offset, true);
 		if (rc) {
 			CAM_ERR(CAM_CSIPHY, "Update enable lane failed, rc: %d", rc);
+			cam_csiphy_disable_hw(csiphy_dev, offset);
 			goto cpas_stop;
 		}
 
