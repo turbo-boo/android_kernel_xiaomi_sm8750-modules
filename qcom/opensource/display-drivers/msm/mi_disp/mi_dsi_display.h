@@ -89,6 +89,12 @@ int mi_dsi_display_read_panel_build_id(struct dsi_display *display);
 
 int mi_dsi_display_get_fps(void *display, struct disp_fps_info *fps_info);
 
+ssize_t mi_dsi_display_show_timing_info(void *display,
+			char *buf, size_t size);
+
+ssize_t mi_dsi_display_show_timing_switch_info(void *display,
+			char *buf, size_t size);
+
 int mi_dsi_display_set_doze_brightness(void *display,
 			u32 doze_brightness);
 

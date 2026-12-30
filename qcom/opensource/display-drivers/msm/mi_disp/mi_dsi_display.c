@@ -1071,6 +1071,64 @@ int mi_dsi_display_get_fps(void *display, struct disp_fps_info *fps_info)
 	return ret;
 }
 
+ssize_t mi_dsi_display_show_timing_info(void *display,
+			char *buf, size_t size)
+{
+	struct dsi_display *dsi_display = (struct dsi_display *)display;
+	struct dsi_display_mode *cur_mode = NULL;
+	int ret = 0;
+
+	if (!dsi_display || !dsi_display->panel || !buf) {
+		DISP_ERROR("Invalid params\n");
+		return -EINVAL;
+	}
+
+	mutex_lock(&dsi_display->display_lock);
+	cur_mode = dsi_display->panel->cur_mode;
+	if (!cur_mode) {
+		ret = scnprintf(buf, size, "null\n");
+	} else {
+		ret = scnprintf(buf, size,
+			"fps=%u h_active=%u v_active=%u ddic_mode=%s sf_fps=%u ddic_min_fps=%u\n",
+			cur_mode->timing.refresh_rate,
+			cur_mode->timing.h_active, cur_mode->timing.v_active,
+			get_ddic_mode_name(cur_mode->mi_timing.ddic_mode),
+			cur_mode->mi_timing.sf_refresh_rate,
+			cur_mode->mi_timing.ddic_min_refresh_rate);
+	}
+	mutex_unlock(&dsi_display->display_lock);
+
+	return ret;
+}
+
+ssize_t mi_dsi_display_show_timing_switch_info(void *display,
+			char *buf, size_t size)
+{
+	struct dsi_display *dsi_display = (struct dsi_display *)display;
+	struct mi_dsi_panel_cfg *mi_cfg = NULL;
+	int ret = 0;
+
+	if (!dsi_display || !dsi_display->panel || !buf) {
+		DISP_ERROR("Invalid params\n");
+		return -EINVAL;
+	}
+
+	mutex_lock(&dsi_display->display_lock);
+	mi_cfg = &dsi_display->panel->mi_cfg;
+	ret = scnprintf(buf, size,
+		"last_rc=%d skipped=%d target_fps=%u target_mode=%s target_min_fps=%u applied_fps=%u applied_mode=%s applied_min_fps=%u\n",
+		mi_cfg->last_switch_rc, mi_cfg->last_switch_skipped,
+		mi_cfg->last_switch_target_fps,
+		get_ddic_mode_name(mi_cfg->last_switch_target_mode),
+		mi_cfg->last_switch_target_min_fps,
+		mi_cfg->last_refresh_rate,
+		get_ddic_mode_name(mi_cfg->last_fps_mode),
+		mi_cfg->last_ddic_min_refresh_rate);
+	mutex_unlock(&dsi_display->display_lock);
+
+	return ret;
+}
+
 int mi_dsi_display_set_doze_brightness(void *display,
 			u32 doze_brightness)
 {

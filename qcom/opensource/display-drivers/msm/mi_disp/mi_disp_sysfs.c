@@ -219,6 +219,30 @@ static ssize_t dynamic_fps_show(struct device *device,
 	return ret;
 }
 
+static ssize_t timing_info_show(struct device *device,
+			struct device_attribute *attr, char *buf)
+{
+	struct disp_display *dd_ptr = to_disp_display(device);
+
+	if (dd_ptr->intf_type != MI_INTF_DSI)
+		return snprintf(buf, PAGE_SIZE, "Unsupported display(%s intf)\n",
+			get_disp_intf_type_name(dd_ptr->intf_type));
+
+	return mi_dsi_display_show_timing_info(dd_ptr->display, buf, PAGE_SIZE);
+}
+
+static ssize_t timing_switch_info_show(struct device *device,
+			struct device_attribute *attr, char *buf)
+{
+	struct disp_display *dd_ptr = to_disp_display(device);
+
+	if (dd_ptr->intf_type != MI_INTF_DSI)
+		return snprintf(buf, PAGE_SIZE, "Unsupported display(%s intf)\n",
+			get_disp_intf_type_name(dd_ptr->intf_type));
+
+	return mi_dsi_display_show_timing_switch_info(dd_ptr->display, buf, PAGE_SIZE);
+}
+
 static ssize_t doze_brightness_store(struct device *device,
 			   struct device_attribute *attr,
 			   const char *buf, size_t count)
@@ -443,6 +467,8 @@ static DEVICE_ATTR_RO(panel_info);
 static DEVICE_ATTR_RO(panel_build_id);
 static DEVICE_ATTR_RO(wp_info);
 static DEVICE_ATTR_RO(dynamic_fps);
+static DEVICE_ATTR_RO(timing_info);
+static DEVICE_ATTR_RO(timing_switch_info);
 static DEVICE_ATTR_RW(doze_brightness);
 static DEVICE_ATTR_RW(brightness_clone);
 static DEVICE_ATTR_RO(max_brightness_clone);
@@ -460,6 +486,8 @@ static struct attribute *disp_feature_attrs[] = {
 	&dev_attr_panel_build_id.attr,
 	&dev_attr_wp_info.attr,
 	&dev_attr_dynamic_fps.attr,
+	&dev_attr_timing_info.attr,
+	&dev_attr_timing_switch_info.attr,
 	&dev_attr_doze_brightness.attr,
 	&dev_attr_brightness_clone.attr,
 	&dev_attr_max_brightness_clone.attr,
