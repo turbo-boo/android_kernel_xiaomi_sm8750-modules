@@ -104,6 +104,8 @@ typedef struct {
 #ifdef CONFIG_TRUSTED_TOUCH
 	struct completion tui_finish;
 	bool tui_process;
+	/* report path to restore after trusted touch */
+	bool tui_restore_raw;
 #endif
 } xiaomi_driver_data_t;
 

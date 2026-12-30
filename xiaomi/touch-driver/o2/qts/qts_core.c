@@ -462,8 +462,14 @@ static int qts_trusted_touch_pvm_vm_mode_enable(struct qts_data *qts_data)
 		rc =  -EPERM;
 		goto error;
 	}
-	if (qts_data->vendor_ops.pre_la_tui_enable)
-		qts_data->vendor_ops.pre_la_tui_enable(qts_data->vendor_data);
+	if (qts_data->vendor_ops.pre_la_tui_enable) {
+		rc = qts_data->vendor_ops.pre_la_tui_enable(qts_data->vendor_data);
+		if (rc) {
+			pr_err("pre_la_tui_enable failed rc:%d\n", rc);
+			atomic_set(&qts_data->trusted_touch_transition, 0);
+			goto error;
+		}
+	}
 	/* i2c session start and resource acquire */
 	if (qts_bus_get(qts_data) < 0) {
 		pr_err("qts_bus_get failed\n");

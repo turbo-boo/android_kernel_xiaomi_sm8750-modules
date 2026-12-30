@@ -906,21 +906,36 @@ static int syna_tcm_get_irq_num(void *data)
 static int syna_tcm_pre_la_tui_enable(void *data)
 {
 	struct syna_tcm *tcm =  (struct syna_tcm *)data;
+	bool was_raw;
+	int retval;
+
 	if (IS_ERR_OR_NULL(tcm))
 		return -EINVAL;
-	syna_tcm_enable_touch_raw(0);
-	xiaomi_driver_data.tui_process = true;
-	reinit_completion(&xiaomi_driver_data.tui_finish);
-	 return 0;
+	mutex_lock(&report_mode_mutex);
+	was_raw = tcm->enable_touch_raw;
+	retval = syna_tcm_set_report_mode(tcm, false);
+	if (!retval) {
+		xiaomi_driver_data.tui_restore_raw = was_raw;
+		reinit_completion(&xiaomi_driver_data.tui_finish);
+		xiaomi_driver_data.tui_process = true;
+	}
+	mutex_unlock(&report_mode_mutex);
+	/* trusted touch will not start, so go back to the previous path */
+	if (retval)
+		syna_tcm_enable_touch_raw(was_raw);
+	return retval;
 }
 static int syna_tcm_post_la_tui_disable(void *data)
 {
 	struct syna_tcm *tcm =  (struct syna_tcm *)data;
 	if (IS_ERR_OR_NULL(tcm))
 		return -EINVAL;
-	syna_tcm_enable_touch_raw(1);
+	mutex_lock(&report_mode_mutex);
+	syna_tcm_set_report_mode(tcm, xiaomi_driver_data.tui_restore_raw);
 	complete_all(&xiaomi_driver_data.tui_finish);
 	xiaomi_driver_data.tui_process = false;
+	mutex_unlock(&report_mode_mutex);
+	syna_tcm_check_report_path(tcm);
 	 return 0;
 }
 
