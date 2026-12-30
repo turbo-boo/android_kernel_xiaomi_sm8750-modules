@@ -274,11 +274,40 @@ static int dsi_panel_trigger_esd_attack(struct dsi_panel *panel)
 	return dsi_panel_trigger_esd_attack_sub(reset_gpio);
 }
 
+#ifdef MI_DISPLAY_MODIFY
+/* panel_lock must be held for both LTPO history helpers */
+static void dsi_panel_invalidate_ltpo_state(struct dsi_panel *panel)
+{
+	panel->mi_cfg.last_refresh_rate = 0;
+	panel->mi_cfg.last_fps_mode = DDIC_MODE_NORMAL;
+	panel->mi_cfg.last_ddic_min_refresh_rate = 0;
+}
+
+static void dsi_panel_record_ltpo_state(struct dsi_panel *panel)
+{
+	struct mi_dsi_panel_cfg *mi_cfg = &panel->mi_cfg;
+	struct mi_mode_info *mi_timing = &panel->cur_mode->mi_timing;
+
+	if (mi_timing->ddic_mode == DDIC_MODE_NORMAL)
+		mi_cfg->last_refresh_rate = panel->cur_mode->timing.refresh_rate;
+	else if (mi_timing->ddic_mode == DDIC_MODE_IDLE)
+		mi_cfg->last_refresh_rate = mi_timing->ddic_min_refresh_rate;
+	else if ((mi_timing->ddic_mode == DDIC_MODE_AUTO) || (mi_timing->ddic_mode == DDIC_MODE_QSYNC))
+		mi_cfg->last_refresh_rate = mi_timing->sf_refresh_rate;
+	mi_cfg->last_fps_mode = mi_timing->ddic_mode;
+	mi_cfg->last_ddic_min_refresh_rate = mi_timing->ddic_min_refresh_rate;
+}
+#endif
+
 static int dsi_panel_reset(struct dsi_panel *panel)
 {
 	int rc = 0;
 	struct dsi_panel_reset_config *r_config = &panel->reset_config;
 	int i;
+
+#ifdef MI_DISPLAY_MODIFY
+	dsi_panel_invalidate_ltpo_state(panel);
+#endif
 
 	if (!gpio_is_valid(r_config->reset_gpio))
 		goto skip_reset_gpio;
@@ -5360,6 +5389,11 @@ int dsi_panel_set_lp1(struct dsi_panel *panel)
 	if (!panel->panel_initialized)
 		goto exit;
 
+#ifdef MI_DISPLAY_MODIFY
+	/* AOD reprograms the DDIC, so send the next Auto/Idle switch */
+	mi_cfg->last_ddic_min_refresh_rate = 0;
+#endif
+
 	/*
 	 * Consider LP1->LP2->LP1.
 	 * If the panel is already in LP mode, do not need to
@@ -5482,6 +5516,10 @@ int dsi_panel_set_nolp(struct dsi_panel *panel)
 	mutex_lock(&panel->panel_lock);
 	if (!panel->panel_initialized)
 		goto exit;
+
+#ifdef MI_DISPLAY_MODIFY
+	mi_cfg->last_ddic_min_refresh_rate = 0;
+#endif
 
 	/*
 	 * Consider about LP1->LP2->NOLP.
@@ -5922,6 +5960,8 @@ int dsi_panel_switch(struct dsi_panel *panel)
 #ifdef MI_DISPLAY_MODIFY
 	struct mi_dsi_panel_cfg *mi_cfg  = NULL;
 	struct mi_mode_info *mi_timing  = NULL;
+	bool skip_timing_switch = false;
+	bool same_floor_auto_idle;
 #endif
 
 	if (!panel) {
@@ -5932,35 +5972,61 @@ int dsi_panel_switch(struct dsi_panel *panel)
 	mutex_lock(&panel->panel_lock);
 #ifdef MI_DISPLAY_MODIFY
 	mi_cfg = &panel->mi_cfg;
+	if (!panel->cur_mode) {
+		DSI_ERR("[%s] no valid mode to switch to\n", panel->name);
+		rc = -EINVAL;
+		goto unlock;
+	}
 	mi_timing = &panel->cur_mode->mi_timing;
 
+	/* Auto/Idle pairs with the same floor can share their programming */
+	same_floor_auto_idle = !mi_cfg->last_switch_rc &&
+		mi_cfg->panel_state == PANEL_STATE_ON &&
+		mi_cfg->last_ddic_min_refresh_rate ==
+			mi_timing->ddic_min_refresh_rate &&
+		((mi_cfg->last_fps_mode == DDIC_MODE_AUTO &&
+		  mi_timing->ddic_mode == DDIC_MODE_IDLE) ||
+		 (mi_cfg->last_fps_mode == DDIC_MODE_IDLE &&
+		  mi_timing->ddic_mode == DDIC_MODE_AUTO));
+	if (mi_get_panel_id(mi_cfg->mi_panel_id) == O3_PANEL_PA)
+		skip_timing_switch = same_floor_auto_idle &&
+			(mi_timing->ddic_min_refresh_rate == 1 ||
+			 mi_timing->ddic_min_refresh_rate == 10);
+	else if (mi_cfg->mi_panel_id == O3_36_02_0B_PANEL_ID)
+		/* only its 1 Hz Auto and Idle DT commands are identical */
+		skip_timing_switch = same_floor_auto_idle &&
+			mi_timing->ddic_min_refresh_rate == 1;
+	if (skip_timing_switch)
+		goto record_switch_result;
+
 	if (mi_get_panel_id(mi_cfg->mi_panel_id) == O3_PANEL_PA) {
-		mi_dsi_set_switch_cmd_before(panel, mi_timing->ddic_mode);
+		rc = mi_dsi_set_switch_cmd_before(panel);
+		if (rc) {
+			DSI_ERR("[%s] failed to send pre timing switch cmds, rc=%d\n",
+				panel->name, rc);
+			goto record_switch_result;
+		}
 		mi_dsi_update_switch_cmd_O3(panel, DSI_CMD_SET_TIMING_SWITCH_UPDATE,
 			DSI_CMD_SET_TIMING_SWITCH);
 	}
-
-	if (mi_get_panel_id(mi_cfg->mi_panel_id) == O3_PANEL_PA &&
-		((mi_cfg->last_refresh_rate == 1 && ( mi_timing->ddic_mode == DDIC_MODE_AUTO))
-		|| (( mi_timing->ddic_mode == DDIC_MODE_IDLE) && (mi_timing->ddic_min_refresh_rate == 1)
-		&& (mi_cfg->last_fps_mode == DDIC_MODE_AUTO))))
-			DISP_DEBUG("[%s] O3 switch auto 1hz to auto 1hz remove delay cmd \n",
-				panel->name);
-	else
 #endif
-			rc = dsi_panel_tx_cmd_set(panel, DSI_CMD_SET_TIMING_SWITCH, false);
-
+	rc = dsi_panel_tx_cmd_set(panel, DSI_CMD_SET_TIMING_SWITCH, false);
 	if (rc)
 		DSI_ERR("[%s] failed to send DSI_CMD_SET_TIMING_SWITCH cmds, rc=%d\n",
 				panel->name, rc);
+
 #ifdef MI_DISPLAY_MODIFY
-	if (mi_timing->ddic_mode == DDIC_MODE_NORMAL)
-		mi_cfg->last_refresh_rate = panel->cur_mode->timing.refresh_rate;
-	else if (mi_timing->ddic_mode == DDIC_MODE_IDLE)
-		mi_cfg->last_refresh_rate = mi_timing->ddic_min_refresh_rate;
-	else if ((mi_timing->ddic_mode == DDIC_MODE_AUTO) || (mi_timing->ddic_mode == DDIC_MODE_QSYNC))
-		mi_cfg->last_refresh_rate = mi_timing->sf_refresh_rate;
-	mi_cfg->last_fps_mode = mi_timing->ddic_mode;
+record_switch_result:
+	mi_cfg->last_switch_rc = rc;
+	mi_cfg->last_switch_skipped = skip_timing_switch;
+	mi_cfg->last_switch_target_fps = panel->cur_mode->timing.refresh_rate;
+	mi_cfg->last_switch_target_mode = mi_timing->ddic_mode;
+	mi_cfg->last_switch_target_min_fps = mi_timing->ddic_min_refresh_rate;
+
+	/* only a successful switch updates the applied timing state */
+	if (!rc)
+		dsi_panel_record_ltpo_state(panel);
+unlock:
 #endif
 	mutex_unlock(&panel->panel_lock);
 #ifdef MI_DISPLAY_MODIFY
@@ -6040,6 +6106,8 @@ int dsi_panel_enable(struct dsi_panel *panel)
 	panel->panel_initialized = true;
 #ifdef MI_DISPLAY_MODIFY
 	panel->mi_cfg.panel_state = PANEL_STATE_ON;
+	/* the ON sequence programs cur_mode's DDIC timing */
+	dsi_panel_record_ltpo_state(panel);
 	if (panel->mi_cfg.flatmode_default_on_enabled) {
 		panel->mi_cfg.feature_val[DISP_FEATURE_FLAT_MODE] = FEATURE_ON;
 		panel->mi_cfg.flat_cfg.cur_flat_state = FEATURE_ON;
@@ -6177,6 +6245,7 @@ int dsi_panel_disable(struct dsi_panel *panel)
 	panel->power_mode = SDE_MODE_DPMS_OFF;
 
 #ifdef MI_DISPLAY_MODIFY
+	dsi_panel_invalidate_ltpo_state(panel);
 	mi_cfg->feature_val[DISP_FEATURE_HBM] = FEATURE_OFF;
 	mi_cfg->feature_val[DISP_FEATURE_FLAT_MODE] = FEATURE_OFF;
 	mi_cfg->dimming_state = STATE_NONE;

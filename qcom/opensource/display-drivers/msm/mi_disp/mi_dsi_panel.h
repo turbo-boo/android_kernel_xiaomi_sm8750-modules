@@ -160,6 +160,14 @@ struct mi_dsi_panel_cfg {
     /* record the last refresh_rate */
 	u32 last_refresh_rate;
 	u32 last_fps_mode;
+	u32 last_ddic_min_refresh_rate;
+
+	/* last timing switch result, updated even when the switch fails */
+	int last_switch_rc;
+	bool last_switch_skipped;
+	u32 last_switch_target_fps;
+	u32 last_switch_target_mode;
+	u32 last_switch_target_min_fps;
 
 	/* Dimming */
 	u32 panel_on_dimming_delay;
@@ -330,7 +338,7 @@ int dsi_panel_parse_wp_reg_read_config(struct dsi_panel *panel);
 
 int dsi_panel_parse_cell_id_read_config(struct dsi_panel *panel);
 
-int mi_dsi_set_switch_cmd_before(struct dsi_panel *panel, int fps_mode);
+int mi_dsi_set_switch_cmd_before(struct dsi_panel *panel);
 int mi_dsi_panel_set_nolp_locked(struct dsi_panel *panel);
 int mi_dsi_panel_update_gamma_param(struct dsi_panel * panel, u32 cmd_update_index,
                enum dsi_cmd_set_type type);

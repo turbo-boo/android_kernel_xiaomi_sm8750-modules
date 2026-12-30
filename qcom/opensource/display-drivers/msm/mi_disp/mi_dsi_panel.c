@@ -2184,32 +2184,20 @@ int mi_dsi_update_switch_cmd_O3(struct dsi_panel *panel, u32 cmd_update_index, u
 	return 0;
 }
 
-int mi_dsi_set_switch_cmd_before(struct dsi_panel *panel, int fps_mode)
+int mi_dsi_set_switch_cmd_before(struct dsi_panel *panel)
 {
 	int rc = 0;
 	int last_fps = 0;
 	int last_fps_mode = 0;
 	struct mi_dsi_panel_cfg *mi_cfg  = NULL;
-	struct mi_mode_info *mi_timing  = NULL;
 
 	if (!panel || !panel->cur_mode) {
 		DISP_ERROR("invalid params\n");
 		return -EINVAL;
 	}
-	DISP_DEBUG("[%s] DSI_CMD_SET_MI_TIMING_SWITCH BEFOR, fps=%d\n",
-		       panel->name, last_fps);
 	mi_cfg = &panel->mi_cfg;
 	last_fps = mi_cfg->last_refresh_rate;
 	last_fps_mode = mi_cfg->last_fps_mode;
-	mi_timing = &panel->cur_mode->mi_timing;
-
-	if ((last_fps == 1 && (fps_mode == DDIC_MODE_AUTO))
-		|| ((fps_mode == DDIC_MODE_IDLE) && (mi_timing->ddic_min_refresh_rate == 1)
-		&& (last_fps_mode == DDIC_MODE_AUTO))) {
-		DSI_DEBUG("[%s] O3 switch idle 1hz to auto 1hz remove delay cmd, rc=%d\n",
-		       panel->name, rc);
-		return rc;
-	}
 
 	if (last_fps == 120 && ((last_fps_mode == DDIC_MODE_AUTO) || (last_fps_mode == DDIC_MODE_QSYNC))) {
 		mi_dsi_update_switch_cmd_O3(panel, DSI_CMD_SET_TIMING_SWITCH_FROM_AUTO_UPDATE,

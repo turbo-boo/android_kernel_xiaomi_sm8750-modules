@@ -226,6 +226,9 @@ int mi_dsi_panel_parse_config(struct dsi_panel *panel)
 	struct dsi_parser_utils *utils = &panel->utils;
 	struct mi_dsi_panel_cfg *mi_cfg = &panel->mi_cfg;
 
+	/* no timing switch has been executed yet */
+	mi_cfg->last_switch_rc = -ENODATA;
+
 	mi_cfg->panel_build_id_read_needed =
 		utils->read_bool(utils->data, "mi,panel-build-id-read-needed");
 	if (mi_cfg->panel_build_id_read_needed) {
