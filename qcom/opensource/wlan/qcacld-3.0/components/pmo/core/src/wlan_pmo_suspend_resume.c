@@ -1866,6 +1866,7 @@ pmo_core_config_non_li_offload_modulated_dtim(struct wlan_objmgr_vdev *vdev,
 	QDF_STATUS status;
 	uint8_t vdev_id;
 	uint32_t max_dtim;
+	uint8_t dtim_period;
 
 	pmo_enter();
 
@@ -1886,8 +1887,8 @@ pmo_core_config_non_li_offload_modulated_dtim(struct wlan_objmgr_vdev *vdev,
 	if (!beacon_interval_mod)
 		beacon_interval_mod = 1;
 
-	max_dtim = (pmo_core_get_vdev_dtim_period(vdev)
-		 * beacon_interval_mod);
+	dtim_period = pmo_core_get_vdev_dtim_period(vdev);
+	max_dtim = dtim_period * beacon_interval_mod;
 
 	if (!max_dtim) {
 		pmo_err("Invalid dtim period");
@@ -1902,17 +1903,11 @@ pmo_core_config_non_li_offload_modulated_dtim(struct wlan_objmgr_vdev *vdev,
 		max_mod_dtim = 1;
 
 	/* Calculate Listen Interval from provided mod DTIM */
+	listen_interval = min(mod_dtim, max_mod_dtim) * dtim_period;
 	qdf_spin_lock_bh(&vdev_ctx->pmo_vdev_lock);
 	vdev_ctx->dyn_modulated_dtim = mod_dtim;
 	prev_dtim_enabled = vdev_ctx->dyn_modulated_dtim_enabled;
 	vdev_ctx->dyn_modulated_dtim_enabled = mod_dtim != 1;
-	if (vdev_ctx->dyn_modulated_dtim > max_mod_dtim) {
-		listen_interval = max_mod_dtim *
-			pmo_core_get_vdev_dtim_period(vdev);
-	} else {
-		listen_interval = vdev_ctx->dyn_modulated_dtim  *
-			pmo_core_get_vdev_dtim_period(vdev);
-	}
 	qdf_spin_unlock_bh(&vdev_ctx->pmo_vdev_lock);
 
 	if (prev_dtim_enabled || mod_dtim != 1) {
@@ -1984,6 +1979,7 @@ pmo_core_config_li_offload_modulated_dtim(struct wlan_objmgr_vdev *vdev,
 			  vdev_id);
 		pmo_core_vdev_set_moddtim_user_active(vdev, true);
 	} else {
+		pmo_core_vdev_set_moddtim_user_active(vdev, false);
 		pmo_err("Failed to Set modulated dtim for vdev id %d",
 			vdev_id);
 	}
