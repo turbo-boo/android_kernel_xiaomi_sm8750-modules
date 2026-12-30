@@ -38,6 +38,7 @@
 
 #include <linux/spi/spi.h>
 #include <linux/interrupt.h>
+#include <linux/iopoll.h>
 
 #include "syna_tcm2.h"
 #include "syna_tcm2_cdev.h"
@@ -908,6 +909,8 @@ exit:
 static void syna_spi_hw_reset(struct syna_hw_interface *hw_if, int reset_delay_ms)
 {
 	struct syna_hw_rst_data *rst = &hw_if->bdata_rst;
+	struct syna_hw_attn_data *attn = &hw_if->bdata_attn;
+	int level;
 
 	if (rst->reset_gpio == 0)
 		return;
@@ -918,10 +921,20 @@ static void syna_spi_hw_reset(struct syna_hw_interface *hw_if, int reset_delay_m
 	gpio_set_value(rst->reset_gpio, (rst->reset_on_state & 0x01));
 	syna_pal_sleep_ms(rst->reset_active_ms);
 	gpio_set_value(rst->reset_gpio, ((!rst->reset_on_state) & 0x01));
-	if (reset_delay_ms != 0)
-		syna_pal_sleep_ms(reset_delay_ms);
-	else
+	if (!reset_delay_ms) {
 		syna_pal_sleep_ms(rst->reset_delay_ms);
+		return;
+	}
+
+	/* Only a fresh ATTN can shorten resume. The caller verifies REPORT_IDENTIFY. */
+	if (!gpio_is_valid(attn->irq_gpio) ||
+	    gpio_get_value(attn->irq_gpio) == attn->irq_on_state) {
+		syna_pal_sleep_ms(reset_delay_ms);
+		return;
+	}
+
+	read_poll_timeout(gpio_get_value, level, level == attn->irq_on_state,
+			  8000, reset_delay_ms * USEC_PER_MSEC, true, attn->irq_gpio);
 }
 
 
