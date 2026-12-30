@@ -1623,6 +1623,8 @@ hdd_suspend_wlan(void)
 
 	hdd_for_each_adapter_dev_held_safe(hdd_ctx, adapter, next_adapter,
 					   NET_DEV_HOLD_SUSPEND_WLAN) {
+		bool connected = false;
+
 		hdd_adapter_for_each_active_link_info(adapter, link_info) {
 			if (wlan_hdd_validate_vdev_id(link_info->vdev_id) ||
 			    !link_info->vdev ||
@@ -1634,10 +1636,10 @@ hdd_suspend_wlan(void)
 						hdd_ctx, link_info->vdev_id);
 
 			hdd_enable_gtk_offload(link_info->vdev);
-
+			connected = true;
 		}
-		/* Configure supported OffLoads */
-		hdd_enable_host_offloads(adapter, pmo_apps_suspend);
+		if (connected)
+			hdd_enable_host_offloads(adapter, pmo_apps_suspend);
 		hdd_adapter_dev_put_debug(adapter, NET_DEV_HOLD_SUSPEND_WLAN);
 	}
 
@@ -1687,19 +1689,22 @@ static int hdd_resume_wlan(void)
 	/*loop through all adapters. Concurrency */
 	hdd_for_each_adapter_dev_held_safe(hdd_ctx, adapter, next_adapter,
 					   NET_DEV_HOLD_RESUME_WLAN) {
+		bool resumed = false;
+
 		hdd_adapter_for_each_active_link_info(adapter, link_info) {
 			if (wlan_hdd_validate_vdev_id(link_info->vdev_id))
 				continue;
 
-			/* Disable supported OffLoads */
-			hdd_disable_host_offloads(adapter, pmo_apps_resume);
+			if (!resumed)
+				hdd_disable_host_offloads(adapter, pmo_apps_resume);
 
 			if (adapter->device_mode == QDF_STA_MODE)
 				status = hdd_disable_default_pkt_filters(
 						hdd_ctx, link_info->vdev_id);
-
-			hdd_restart_tsf_sync_post_wlan_resume(adapter);
+			resumed = true;
 		}
+		if (resumed)
+			hdd_restart_tsf_sync_post_wlan_resume(adapter);
 		hdd_adapter_dev_put_debug(adapter, NET_DEV_HOLD_RESUME_WLAN);
 	}
 
