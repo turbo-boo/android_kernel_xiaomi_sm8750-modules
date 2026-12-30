@@ -8592,7 +8592,9 @@ int dsi_display_set_mode(struct dsi_display *display,
 
 #ifdef MI_DISPLAY_MODIFY
 	if (display->panel->cur_mode->timing.refresh_rate != timing.refresh_rate ||
-		display->panel->cur_mode->mi_timing.ddic_mode != adj_mode.mi_timing.ddic_mode) {
+		display->panel->cur_mode->mi_timing.ddic_mode != adj_mode.mi_timing.ddic_mode ||
+		display->panel->cur_mode->mi_timing.ddic_min_refresh_rate !=
+			adj_mode.mi_timing.ddic_min_refresh_rate) {
 
 		mi_disp_feature_event_notify_by_type(mi_get_disp_id(display->display_type),
 			MI_DISP_EVENT_FPS, sizeof(timing.refresh_rate), adj_mode.mi_timing.ddic_min_refresh_rate);
