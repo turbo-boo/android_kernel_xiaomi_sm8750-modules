@@ -298,6 +298,14 @@ const char *hdd_action_type_to_string(enum netif_action_type action);
 void wlan_hdd_netif_queue_control(struct hdd_adapter *adapter,
 		enum netif_action_type action, enum netif_reason_type reason);
 
+/**
+ * wlan_hdd_netif_queue_resume() - undo a control path pause of all queues
+ * @adapter: adapter handle
+ *
+ * Return: None
+ */
+void wlan_hdd_netif_queue_resume(struct hdd_adapter *adapter);
+
 #ifdef FEATURE_MONITOR_MODE_SUPPORT
 /**
  * wlan_hdd_init_mon_link() -Initialize mon link

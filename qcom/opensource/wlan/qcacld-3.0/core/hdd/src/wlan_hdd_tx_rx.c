@@ -1084,11 +1084,30 @@ void hdd_stop_queues_for_ac(struct net_device *dev, enum hdd_wmm_linuxac ac)
 		netif_stop_subqueue(dev, TX_GET_QUEUE_IDX(ac, i));
 }
 
+/* netif_tx_wake_all_queues(), except ACs still held by flow control */
+static void hdd_wake_unpaused_queues(struct hdd_adapter *adapter)
+{
+	static const uint32_t ac_pause_bit[] = {
+		[HDD_LINUX_AC_VO] = BIT(WLAN_DATA_FLOW_CTRL_VO),
+		[HDD_LINUX_AC_VI] = BIT(WLAN_DATA_FLOW_CTRL_VI),
+		[HDD_LINUX_AC_BE] = BIT(WLAN_DATA_FLOW_CTRL_BE_BK),
+		[HDD_LINUX_AC_BK] = BIT(WLAN_DATA_FLOW_CTRL_BE_BK),
+		[HDD_LINUX_AC_HI_PRIO] = BIT(WLAN_DATA_FLOW_CTRL_PRI),
+	};
+	unsigned int i;
+
+	for (i = 0; i < adapter->dev->num_tx_queues; i++)
+		if (!(adapter->subqueue_pause_map &
+		      ac_pause_bit[i / TX_QUEUES_PER_AC]))
+			netif_wake_subqueue(adapter->dev, i);
+}
+
 /**
- * wlan_hdd_netif_queue_control() - Use for netif_queue related actions
+ * __wlan_hdd_netif_queue_control() - Use for netif_queue related actions
  * @adapter: adapter handle
  * @action: action type
  * @reason: reason type
+ * @keep_ac_pause: keep flow controlled ACs stopped on wake all
  *
  * This is single function which is used for netif_queue related
  * actions like start/stop of network queues and on/off carrier
@@ -1096,8 +1115,10 @@ void hdd_stop_queues_for_ac(struct net_device *dev, enum hdd_wmm_linuxac ac)
  *
  * Return: None
  */
-void wlan_hdd_netif_queue_control(struct hdd_adapter *adapter,
-	enum netif_action_type action, enum netif_reason_type reason)
+static void __wlan_hdd_netif_queue_control(struct hdd_adapter *adapter,
+					   enum netif_action_type action,
+					   enum netif_reason_type reason,
+					   bool keep_ac_pause)
 {
 	uint32_t temp_map;
 	uint8_t index;
@@ -1253,6 +1274,8 @@ void wlan_hdd_netif_queue_control(struct hdd_adapter *adapter,
 		adapter->pause_map &= ~(1 << reason);
 		if (!adapter->pause_map) {
 			netif_tx_start_all_queues(adapter->dev);
+			/* No AC is stopped now; drop bits a lost ON left behind */
+			adapter->subqueue_pause_map = 0;
 			wlan_hdd_update_pause_time(adapter, temp_map);
 		}
 		spin_unlock_bh(&adapter->pause_map_lock);
@@ -1263,7 +1286,12 @@ void wlan_hdd_netif_queue_control(struct hdd_adapter *adapter,
 		temp_map = adapter->pause_map;
 		adapter->pause_map &= ~(1 << reason);
 		if (!adapter->pause_map) {
-			netif_tx_wake_all_queues(adapter->dev);
+			if (keep_ac_pause) {
+				hdd_wake_unpaused_queues(adapter);
+			} else {
+				netif_tx_wake_all_queues(adapter->dev);
+				adapter->subqueue_pause_map = 0;
+			}
 			wlan_hdd_update_pause_time(adapter, temp_map);
 		}
 		spin_unlock_bh(&adapter->pause_map_lock);
@@ -1299,6 +1327,7 @@ void wlan_hdd_netif_queue_control(struct hdd_adapter *adapter,
 		adapter->pause_map &= ~(1 << reason);
 		if (!adapter->pause_map) {
 			netif_tx_start_all_queues(adapter->dev);
+			adapter->subqueue_pause_map = 0;
 			wlan_hdd_update_pause_time(adapter, temp_map);
 		}
 		spin_unlock_bh(&adapter->pause_map_lock);
@@ -1335,6 +1364,18 @@ void wlan_hdd_netif_queue_control(struct hdd_adapter *adapter,
 	txq_hist_ptr = &adapter->queue_oper_history[index];
 
 	wlan_hdd_update_queue_history_state(adapter->dev, txq_hist_ptr);
+}
+
+void wlan_hdd_netif_queue_control(struct hdd_adapter *adapter,
+	enum netif_action_type action, enum netif_reason_type reason)
+{
+	__wlan_hdd_netif_queue_control(adapter, action, reason, false);
+}
+
+void wlan_hdd_netif_queue_resume(struct hdd_adapter *adapter)
+{
+	__wlan_hdd_netif_queue_control(adapter, WLAN_WAKE_ALL_NETIF_QUEUE,
+				       WLAN_CONTROL_PATH, true);
 }
 
 void hdd_print_netdev_txq_status(struct net_device *dev)

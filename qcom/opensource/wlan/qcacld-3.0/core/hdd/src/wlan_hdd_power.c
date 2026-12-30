@@ -1790,9 +1790,7 @@ static int hdd_unpause_ns(struct hdd_context *hdd_ctx)
 		/* wake the tx queues */
 		hdd_debug("Enabling queues for dev mode %s",
 			  qdf_opmode_str(adapter->device_mode));
-		wlan_hdd_netif_queue_control(adapter,
-					     WLAN_WAKE_ALL_NETIF_QUEUE,
-					     WLAN_CONTROL_PATH);
+		wlan_hdd_netif_queue_resume(adapter);
 
 		hdd_adapter_dev_put_debug(adapter, NET_DEV_HOLD_RESUME_WLAN);
 	}
@@ -2724,6 +2722,7 @@ static int __wlan_hdd_cfg80211_suspend_wlan(struct wiphy *wiphy,
 	if (ucfg_pmo_suspend_all_components(hdd_ctx->psoc,
 					    QDF_SYSTEM_SUSPEND)) {
 		hdd_err("Some components not ready to suspend!");
+		hdd_unpause_ns(hdd_ctx);
 		return -EAGAIN;
 	}
 
