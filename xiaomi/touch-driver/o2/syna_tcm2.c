@@ -301,7 +301,6 @@ void syna_touch_fod_down_event(struct syna_tcm *tcm, int fod_x, int fod_y, int f
 
 	if (!tcm->fod_finger)
 		LOGI("FOD DOWN Detected\n");
-	update_fod_press_status(1);
 	tcm->fod_finger = true;
 	/*report input event*/
 	input_mt_slot(input_dev, TOUCH_FOD_ID);
@@ -313,6 +312,8 @@ void syna_touch_fod_down_event(struct syna_tcm *tcm, int fod_x, int fod_y, int f
 	input_report_abs(tcm->input_dev, ABS_MT_WIDTH_MAJOR, fod_overlap);
 	input_report_abs(tcm->input_dev, ABS_MT_WIDTH_MINOR, fod_area);
 	input_sync(input_dev);
+	/* publish the press only after its coordinates */
+	update_fod_press_status(1);
 }
 
 void syna_touch_fod_up_event(struct syna_tcm *tcm)
