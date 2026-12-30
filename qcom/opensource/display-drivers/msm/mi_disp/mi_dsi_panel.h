@@ -120,6 +120,10 @@ struct mi_dsi_panel_cfg {
 	/* AOD control */
 	u32 doze_brightness;
 	u32 last_doze_brightness;
+	/* latest requested level, doze_brightness holds the applied one */
+	u32 doze_brightness_request;
+	/* a doze or NOLP command failed, the panel state is unknown */
+	bool doze_state_unknown;
 	u32 fullscreen_aod_status;
 	struct mutex doze_lock;
 	struct wakeup_source *disp_wakelock;

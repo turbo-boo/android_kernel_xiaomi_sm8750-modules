@@ -910,38 +910,41 @@ int mi_dsi_panel_update_doze_cmd_locked(struct dsi_panel *panel, u8 value)
 	return rc;
 }
 
-int mi_dsi_panel_set_doze_brightness(struct dsi_panel *panel,
+/* panel->panel_lock must be held */
+static int mi_dsi_panel_set_doze_brightness_locked(struct dsi_panel *panel,
 			u32 doze_brightness)
 {
-	int rc = 0;
+	enum dsi_cmd_set_type type;
 	struct mi_dsi_panel_cfg *mi_cfg;
-
-	mutex_lock(&panel->panel_lock);
+	int rc;
 
 	if (!dsi_panel_initialized(panel)) {
 		DISP_ERROR("panel is not initialized!\n");
-		rc = -EINVAL;
-		goto exit;
+		return -EINVAL;
 	}
 
 	mi_cfg = &panel->mi_cfg;
+	mi_cfg->doze_brightness_request = doze_brightness;
 
 	if (panel->mi_cfg.panel_state == PANEL_STATE_ON
-		|| mi_cfg->doze_brightness != doze_brightness) {
-		if (doze_brightness == DOZE_BRIGHTNESS_HBM) {
-			panel->mi_cfg.panel_state = PANEL_STATE_DOZE_HIGH;
-			rc = dsi_panel_tx_cmd_set(panel, DSI_CMD_SET_MI_DOZE_HBM, false);
+		|| mi_cfg->doze_brightness != doze_brightness
+		|| (mi_cfg->doze_state_unknown && is_aod_brightness(doze_brightness))) {
+		if (is_aod_brightness(doze_brightness)) {
+			type = doze_brightness == DOZE_BRIGHTNESS_HBM ?
+				DSI_CMD_SET_MI_DOZE_HBM : DSI_CMD_SET_MI_DOZE_LBM;
+			rc = dsi_panel_tx_cmd_set(panel, type, false);
+			if (rc) /* resend once */
+				rc = dsi_panel_tx_cmd_set(panel, type, false);
 			if (rc) {
-				DISP_ERROR("[%s] failed to send DOZE_HBM cmd, rc=%d\n",
-					panel->type, rc);
+				DISP_ERROR("[%s] failed to send %s cmd, rc=%d\n",
+					panel->type,
+					get_doze_brightness_name(doze_brightness), rc);
+				mi_cfg->doze_state_unknown = true;
+				return rc;
 			}
-		} else if (doze_brightness == DOZE_BRIGHTNESS_LBM) {
-			panel->mi_cfg.panel_state = PANEL_STATE_DOZE_LOW;
-			rc = dsi_panel_tx_cmd_set(panel, DSI_CMD_SET_MI_DOZE_LBM, false);
-			if (rc) {
-				DISP_ERROR("[%s] failed to send DOZE_LBM cmd, rc=%d\n",
-					panel->type, rc);
-			}
+			mi_cfg->panel_state = doze_brightness == DOZE_BRIGHTNESS_HBM ?
+				PANEL_STATE_DOZE_HIGH : PANEL_STATE_DOZE_LOW;
+			mi_cfg->doze_state_unknown = false;
 		}
 		mi_cfg->last_doze_brightness = mi_cfg->doze_brightness;
 		mi_cfg->doze_brightness = doze_brightness;
@@ -952,10 +955,48 @@ int mi_dsi_panel_set_doze_brightness(struct dsi_panel *panel,
 			get_doze_brightness_name(doze_brightness));
 	}
 
-exit:
+	return 0;
+}
+
+int mi_dsi_panel_set_doze_brightness(struct dsi_panel *panel,
+			u32 doze_brightness)
+{
+	int rc;
+
+	mutex_lock(&panel->panel_lock);
+	rc = mi_dsi_panel_set_doze_brightness_locked(panel, doze_brightness);
 	mutex_unlock(&panel->panel_lock);
 
 	return rc;
+}
+
+/* panel->panel_lock must be held, leaves doze with the normal brightness */
+static int mi_dsi_panel_doze_to_normal_locked(struct dsi_panel *panel)
+{
+	struct mi_dsi_panel_cfg *mi_cfg = &panel->mi_cfg;
+	int rc;
+
+	if (mi_cfg->panel_state != PANEL_STATE_DOZE_HIGH &&
+		mi_cfg->panel_state != PANEL_STATE_DOZE_LOW &&
+		!mi_cfg->doze_state_unknown)
+		return 0;
+
+	rc = mi_dsi_panel_set_nolp_locked(panel);
+	if (rc) {
+		mi_cfg->doze_state_unknown = true;
+		return rc;
+	}
+
+	mi_cfg->panel_state = PANEL_STATE_ON;
+	mi_cfg->doze_state_unknown = false;
+	mi_cfg->last_ddic_min_refresh_rate = 0;
+	if (mi_cfg->doze_brightness != DOZE_TO_NORMAL) {
+		mi_cfg->last_doze_brightness = mi_cfg->doze_brightness;
+		mi_cfg->doze_brightness = DOZE_TO_NORMAL;
+	}
+	mi_cfg->doze_brightness_request = DOZE_TO_NORMAL;
+
+	return 0;
 }
 
 int mi_dsi_panel_get_doze_brightness(struct dsi_panel *panel,
@@ -1419,6 +1460,9 @@ int mi_dsi_panel_set_disp_param(struct dsi_panel *panel, struct disp_feature_ctl
 		return -EINVAL;
 	}
 
+	/* doze_lock orders this with the power and doze brightness paths */
+	if (ctl->feature_id == DISP_FEATURE_DOZE_BRIGHTNESS)
+		mutex_lock(&panel->mi_cfg.doze_lock);
 	mutex_lock(&panel->panel_lock);
 
 	DISP_TIME_INFO("[%s] feature: %s, value: %d\n", panel->type,
@@ -1469,21 +1513,19 @@ int mi_dsi_panel_set_disp_param(struct dsi_panel *panel, struct disp_feature_ctl
 				MI_DISP_EVENT_HBM, sizeof(ctl->feature_val), ctl->feature_val);
 		break;
 	case DISP_FEATURE_DOZE_BRIGHTNESS:
-		if (is_aod_and_panel_initialized(panel) &&
-			is_aod_brightness(ctl->feature_val)) {
-			if (ctl->feature_val == DOZE_BRIGHTNESS_HBM) {
-				rc = dsi_panel_tx_cmd_set(panel, DSI_CMD_SET_MI_DOZE_HBM, false);
-			} else {
-				rc = dsi_panel_tx_cmd_set(panel, DSI_CMD_SET_MI_DOZE_LBM, false);
-			}
+		if (is_aod_brightness(ctl->feature_val) &&
+			is_aod_and_panel_initialized(panel)) {
+			rc = mi_dsi_panel_set_doze_brightness_locked(panel,
+					ctl->feature_val);
+		} else if (ctl->feature_val == DOZE_TO_NORMAL) {
+			rc = mi_dsi_panel_doze_to_normal_locked(panel);
 		} else {
-			if (mi_get_panel_id(panel->mi_cfg.mi_panel_id) == O3_PANEL_PA) {
-				mi_dsi_update_switch_cmd_O3(panel, DSI_CMD_SET_NOLP_UPDATE,
-							DSI_CMD_SET_NOLP);
-			}
-			rc = dsi_panel_tx_cmd_set(panel, DSI_CMD_SET_NOLP, false);
+			DISP_INFO("[%s] not in AOD, skip %s\n", panel->type,
+				get_doze_brightness_name(ctl->feature_val));
+			break;
 		}
-		mi_cfg->feature_val[DISP_FEATURE_DOZE_BRIGHTNESS] = ctl->feature_val;
+		if (!rc)
+			mi_cfg->feature_val[DISP_FEATURE_DOZE_BRIGHTNESS] = ctl->feature_val;
 		break;
 	case DISP_FEATURE_FLAT_MODE:
 		if (!mi_cfg->flat_sync_te) {
@@ -1598,6 +1640,8 @@ int mi_dsi_panel_set_disp_param(struct dsi_panel *panel, struct disp_feature_ctl
 	}
 exit:
 	mutex_unlock(&panel->panel_lock);
+	if (ctl->feature_id == DISP_FEATURE_DOZE_BRIGHTNESS)
+		mutex_unlock(&panel->mi_cfg.doze_lock);
 	return rc;
 }
 
@@ -1796,7 +1840,8 @@ int mi_dsi_panel_set_nolp_locked(struct dsi_panel *panel)
 	u32 doze_brightness = panel->mi_cfg.doze_brightness;
 	int update_bl = 0;
 
-	if (panel->mi_cfg.panel_state == PANEL_STATE_ON) {
+	if (panel->mi_cfg.panel_state == PANEL_STATE_ON &&
+		!panel->mi_cfg.doze_state_unknown) {
 		DISP_INFO("panel already PANEL_STATE_ON, skip nolp");
 		return rc;
 	}
@@ -1844,9 +1889,6 @@ int mi_dsi_panel_set_nolp_locked(struct dsi_panel *panel)
 	}
 
 	rc = dsi_panel_tx_cmd_set(panel, DSI_CMD_SET_NOLP, false);
-
-	panel->power_mode = SDE_MODE_DPMS_ON;
-
 	return rc;
 }
 

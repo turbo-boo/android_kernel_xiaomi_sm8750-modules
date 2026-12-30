@@ -1651,9 +1651,6 @@ int dsi_display_set_power(struct drm_connector *connector,
 #endif
 	switch (power_mode) {
 	case SDE_MODE_DPMS_LP1:
-#ifdef MI_DISPLAY_MODIFY
-		display->panel->power_mode = power_mode;
-#endif
 		if (display->panel->power_mode == SDE_MODE_DPMS_LP2) {
 			if (dsi_display_set_lp2_load(display, false))
 				DSI_WARN("Failed to remove load of lp2 state\n");
@@ -1662,11 +1659,8 @@ int dsi_display_set_power(struct drm_connector *connector,
 		rc = dsi_panel_set_lp1(display->panel);
 		break;
 	case SDE_MODE_DPMS_LP2:
-#ifdef MI_DISPLAY_MODIFY
-		display->panel->power_mode = power_mode;
-#endif
 		rc = dsi_panel_set_lp2(display->panel);
-		if (dsi_display_set_lp2_load(display, true))
+		if (!rc && dsi_display_set_lp2_load(display, true))
 			DSI_WARN("Failed to set load for lp2 state\n");
 
 		break;
@@ -1693,6 +1687,10 @@ int dsi_display_set_power(struct drm_connector *connector,
 #endif
 		return rc;
 	}
+	if (rc && display->panel->power_mode == SDE_MODE_DPMS_LP2 &&
+			(power_mode == SDE_MODE_DPMS_LP1 || power_mode == SDE_MODE_DPMS_ON) &&
+			dsi_display_set_lp2_load(display, true))
+		DSI_WARN("Failed to restore load of lp2 state\n");
 
 	SDE_EVT32(display->panel->power_mode, power_mode, rc);
 	DSI_DEBUG("Power mode transition from %d to %d %s",
@@ -1701,6 +1699,8 @@ int dsi_display_set_power(struct drm_connector *connector,
 #ifdef MI_DISPLAY_MODIFY
 	if (!rc) {
 		display->panel->power_mode = power_mode;
+		if (power_mode == SDE_MODE_DPMS_LP1 || power_mode == SDE_MODE_DPMS_LP2)
+			mi_dsi_display_wakeup_pending_doze_work(display);
 
 		mi_disp_feature_event_notify_by_type(mi_get_disp_id(display->display_type),
 			MI_DISP_EVENT_POWER, sizeof(power_mode), power_mode);

@@ -1168,6 +1168,8 @@ int mi_dsi_display_set_doze_brightness(void *display,
 	SDE_ATRACE_END("set_doze_brightness");
 	mutex_unlock(&dsi_display->panel->mi_cfg.doze_lock);
 	mi_dsi_release_wakelock(dsi_display->panel);
+	if (ret)
+		goto end;
 
 	disp_id = mi_get_disp_id(dsi_display->display_type);
 	mi_disp_feature_event_notify_by_type(disp_id, MI_DISP_EVENT_DOZE,

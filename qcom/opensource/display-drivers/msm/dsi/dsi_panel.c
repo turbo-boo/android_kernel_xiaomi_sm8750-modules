@@ -5373,7 +5373,8 @@ int dsi_panel_set_lp1(struct dsi_panel *panel)
 {
 	int rc = 0;
 #ifdef MI_DISPLAY_MODIFY
-	struct dsi_display *display = mi_get_primary_dsi_display();
+	bool need_set_doze = false;
+	int aux_rc;
 #endif
 
 	if (!panel) {
@@ -5406,33 +5407,39 @@ int dsi_panel_set_lp1(struct dsi_panel *panel)
 		dsi_pwr_panel_regulator_mode_set(&panel->power_info,
 			"ibb", REGULATOR_MODE_IDLE);
 	rc = dsi_panel_tx_cmd_set(panel, DSI_CMD_SET_LP1, false);
-	if (rc)
+	if (rc) {
 		DSI_ERR("[%s] failed to send DSI_CMD_SET_LP1 cmd, rc=%d\n",
 		       panel->name, rc);
+		goto exit;
+	}
 #ifdef MI_DISPLAY_MODIFY
 	if (mi_cfg->feature_val[DISP_FEATURE_FULLSCREEN_AOD_STATUS]) {
 		if (mi_get_panel_id(panel->mi_cfg.mi_panel_id) == O2_PANEL_PA) {
-			rc = dsi_panel_tx_cmd_set(panel, DSI_CMD_SET_MI_DIMMINGON, false);
+			aux_rc = dsi_panel_tx_cmd_set(panel,
+						DSI_CMD_SET_MI_DIMMINGON, false);
+			if (aux_rc)
+				DSI_ERR("[%s] DIMMINGON failed, rc=%d\n",
+					panel->name, aux_rc);
 			panel->mi_cfg.feature_val[DISP_FEATURE_DIMMING] = FEATURE_ON;
 		}
 	}
+	need_set_doze = mi_get_panel_id(mi_cfg->mi_panel_id) == O3_PANEL_PA &&
+			!mi_cfg->fullscreen_aod_status &&
+			panel->bl_config.bl_level > 0 &&
+			panel->bl_config.bl_level < 150;
 #endif
 exit:
 	mutex_unlock(&panel->panel_lock);
 #ifdef MI_DISPLAY_MODIFY
 	DISP_TIME_INFO("%s panel: DSI_CMD_SET_LP1\n", panel->type);
 
-	/*
-	 * Entering AOD from a dim screen: switch the O3 panel to the low
-	 * doze brightness right away instead of waiting for userspace.
-	 */
-	if (mi_get_panel_id(panel->mi_cfg.mi_panel_id) == O3_PANEL_PA &&
-			!mi_cfg->fullscreen_aod_status &&
-			panel->bl_config.bl_level > 0 &&
-			panel->bl_config.bl_level < 150)
-		mi_dsi_panel_set_doze_brightness(panel, DOZE_BRIGHTNESS_LBM);
-	else
-		mi_dsi_display_wakeup_pending_doze_work(display);
+	if (need_set_doze) {
+		aux_rc = mi_dsi_panel_set_doze_brightness(panel,
+							DOZE_BRIGHTNESS_LBM);
+		if (aux_rc)
+			DSI_ERR("[%s] failed to set doze brightness, rc=%d\n",
+				panel->name, aux_rc);
+	}
 #endif
 	return rc;
 }
@@ -5442,6 +5449,7 @@ int dsi_panel_set_lp2(struct dsi_panel *panel)
 	int rc = 0;
 #ifdef MI_DISPLAY_MODIFY
 	bool need_set_doze = false;
+	int aux_rc;
 #endif
 
 	if (!panel) {
@@ -5454,8 +5462,10 @@ int dsi_panel_set_lp2(struct dsi_panel *panel)
 		goto exit;
 
 #ifdef MI_DISPLAY_MODIFY
-	if (panel->mi_cfg.panel_state == PANEL_STATE_DOZE_HIGH
-		|| panel->mi_cfg.panel_state == PANEL_STATE_DOZE_LOW) {
+	panel->mi_cfg.last_ddic_min_refresh_rate = 0;
+	if ((panel->mi_cfg.panel_state == PANEL_STATE_DOZE_HIGH
+		|| panel->mi_cfg.panel_state == PANEL_STATE_DOZE_LOW)
+		&& !panel->mi_cfg.doze_state_unknown) {
 		DSI_INFO("panel already in aod mode, skip set DSI_CMD_SET_LP2\n");
 		goto exit;
 	} else {
@@ -5470,8 +5480,13 @@ int dsi_panel_set_lp2(struct dsi_panel *panel)
 exit:
 	mutex_unlock(&panel->panel_lock);
 #ifdef MI_DISPLAY_MODIFY
-	if (need_set_doze)
-		mi_dsi_panel_set_doze_brightness(panel, panel->mi_cfg.doze_brightness);
+	if (!rc && need_set_doze) {
+		aux_rc = mi_dsi_panel_set_doze_brightness(panel,
+				panel->mi_cfg.doze_brightness_request);
+		if (aux_rc)
+			DSI_ERR("[%s] failed to set doze brightness, rc=%d\n",
+				panel->name, aux_rc);
+	}
 	DISP_TIME_INFO("%s panel: DSI_CMD_SET_LP2\n", panel->type);
 #endif
 	return rc;
@@ -5547,10 +5562,17 @@ int dsi_panel_set_nolp(struct dsi_panel *panel)
 #else
 	rc = dsi_panel_tx_cmd_set(panel, DSI_CMD_SET_NOLP, false);
 #endif
-	if (rc)
+	if (rc) {
 		DSI_ERR("[%s] failed to send DSI_CMD_SET_NOLP cmd, rc=%d\n",
 		       panel->name, rc);
 #ifdef MI_DISPLAY_MODIFY
+		mi_cfg->doze_state_unknown = true;
+#endif
+		goto exit;
+	}
+#ifdef MI_DISPLAY_MODIFY
+	mi_cfg->panel_state = PANEL_STATE_ON;
+	mi_cfg->doze_state_unknown = false;
 	if (mi_cfg->feature_val[DISP_FEATURE_FULLSCREEN_AOD_STATUS]) {
 		if (mi_get_panel_id(panel->mi_cfg.mi_panel_id) == O2_PANEL_PA) {
 			rc = dsi_panel_tx_cmd_set(panel, DSI_CMD_SET_MI_DIMMINGOFF, false);
@@ -5561,7 +5583,6 @@ int dsi_panel_set_nolp(struct dsi_panel *panel)
 exit:
 	mutex_unlock(&panel->panel_lock);
 #ifdef MI_DISPLAY_MODIFY
-	panel->mi_cfg.panel_state = PANEL_STATE_ON;
 	DISP_TIME_INFO("%s panel: DSI_CMD_SET_NOLP\n", panel->type);
 #endif
 	return rc;
@@ -6250,6 +6271,7 @@ int dsi_panel_disable(struct dsi_panel *panel)
 	mi_cfg->feature_val[DISP_FEATURE_FLAT_MODE] = FEATURE_OFF;
 	mi_cfg->dimming_state = STATE_NONE;
 	panel->mi_cfg.panel_state = PANEL_STATE_OFF;
+	mi_cfg->doze_state_unknown = false;
 	mi_cfg->is_peak_hdr = false;
 	panel->mi_cfg.mafr_enable_flag_ = false;
 	panel->mi_cfg.mafr_debug_switch = false;
