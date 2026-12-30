@@ -1613,7 +1613,10 @@ static int __cam_isp_ctx_recover_sof_timestamp(struct cam_context *ctx, uint64_t
 			"ctx:%u link:0x%x recover time(last:0x%llx,prev:0x%llx,curr:0x%llx)req:%llu",
 			ctx->ctx_id, ctx->link_hdl, a, b, c, request_id);
 	} else {
-		/* Hardware is at frame A (which we supposedly missed) */
+		/* A late SOF may already have advanced the context to this frame. */
+		if (a == curr_ts)
+			return 0;
+
 		CAM_ERR_RATE_LIMIT(CAM_ISP,
 			"ctx:%u link: 0x%x erroneous call to SOF recovery(last:0x%llx, prev:0x%llx, curr:0x%llx) req: %llu",
 			ctx->ctx_id, ctx->link_hdl, a, prev_ts, curr_ts, request_id);
