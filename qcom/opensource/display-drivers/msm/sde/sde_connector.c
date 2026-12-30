@@ -40,6 +40,15 @@
 /* Autorefresh will occur after FRAME_CNT frames. Large values are unlikely */
 #define AUTOREFRESH_MAX_FRAME_CNT 6
 
+/* kickoff retries and static screen timeout for a failed power switch */
+#define SDE_CONNECTOR_POWER_RETRIES		2
+#define SDE_CONNECTOR_POWER_FAIL_DELAY_MS	1000
+
+#ifndef MI_DISPLAY_MODIFY
+static void _sde_connector_report_panel_dead(struct sde_connector *conn,
+		bool skip_pre_kickoff);
+#endif
+
 #define SDE_DEBUG_CONN(c, fmt, ...) SDE_DEBUG("conn%d " fmt,\
 		(c) ? (c)->base.base.id : -1, ##__VA_ARGS__)
 
@@ -1007,6 +1016,12 @@ static int _sde_connector_update_power_locked(struct sde_connector *c_conn)
 		mutex_unlock(&c_conn->lock);
 		rc = set_power(connector, mode, display);
 		mutex_lock(&c_conn->lock);
+		if (rc) {
+#ifdef MI_DISPLAY_MODIFY
+			SDE_ATRACE_END(trace_buf);
+#endif
+			return rc;
+		}
 	}
 	c_conn->last_panel_power_mode = mode;
 
@@ -1025,6 +1040,67 @@ static int _sde_connector_update_power_locked(struct sde_connector *c_conn)
 	SDE_ATRACE_END(trace_buf);
 #endif
 	return rc;
+}
+
+/* c_conn->lock must be held, it is dropped while the display switches */
+static int _sde_connector_apply_power_locked(struct sde_connector *c_conn,
+		u32 retries)
+{
+	int rc;
+
+	/* the fail work must not report while this attempt runs */
+	c_conn->power_retries = 0;
+	rc = _sde_connector_update_power_locked(c_conn);
+	if (!rc)
+		return 0;
+
+	c_conn->power_retries = retries;
+	/* a static screen may not kick off again, so also report from a timer */
+	if (retries && c_conn->lp_mode == SDE_MODE_DPMS_ON)
+		mod_delayed_work(system_wq, &c_conn->power_fail_work,
+			msecs_to_jiffies(SDE_CONNECTOR_POWER_FAIL_DELAY_MS));
+	return rc;
+}
+
+static void _sde_connector_retry_power(struct sde_connector *c_conn)
+{
+	bool report = false;
+	u32 retries;
+
+	mutex_lock(&c_conn->lock);
+	retries = c_conn->power_retries;
+	if (retries && _sde_connector_apply_power_locked(c_conn, retries - 1))
+		report = retries == 1 && c_conn->lp_mode == SDE_MODE_DPMS_ON;
+	mutex_unlock(&c_conn->lock);
+
+	if (report)
+		_sde_connector_report_panel_dead(c_conn, true);
+}
+
+static void sde_connector_power_fail_work(struct work_struct *work)
+{
+	struct sde_connector *c_conn = container_of(to_delayed_work(work),
+			struct sde_connector, power_fail_work);
+	bool report;
+
+	mutex_lock(&c_conn->lock);
+	/* report only an ON switch that is still not applied */
+	report = c_conn->power_retries &&
+			c_conn->lp_mode == SDE_MODE_DPMS_ON;
+	if (report)
+		c_conn->power_retries = 0;
+	mutex_unlock(&c_conn->lock);
+
+	if (report)
+		_sde_connector_report_panel_dead(c_conn, false);
+}
+
+static void _sde_connector_cancel_power_retry(struct sde_connector *c_conn)
+{
+	mutex_lock(&c_conn->lock);
+	c_conn->power_retries = 0;
+	mutex_unlock(&c_conn->lock);
+	cancel_delayed_work_sync(&c_conn->power_fail_work);
 }
 
 static int _sde_connector_update_dimming_bl_lut(struct sde_connector *c_conn,
@@ -1413,7 +1489,8 @@ static int _sde_connector_update_dirty_properties(
 			mutex_lock(&c_conn->lock);
 			c_conn->lp_mode = sde_connector_get_property(
 					connector->state, CONNECTOR_PROP_LP);
-			_sde_connector_update_power_locked(c_conn);
+			_sde_connector_apply_power_locked(c_conn,
+					SDE_CONNECTOR_POWER_RETRIES);
 			mutex_unlock(&c_conn->lock);
 			break;
 		case CONNECTOR_PROP_HDR_METADATA:
@@ -1559,6 +1636,7 @@ int sde_connector_pre_kickoff(struct drm_connector *connector)
 	struct sde_connector_state *c_state;
 	struct msm_display_kickoff_params params;
 	struct dsi_display *display;
+	bool retry_power;
 	int rc;
 
 	if (!connector) {
@@ -1585,11 +1663,19 @@ int sde_connector_pre_kickoff(struct drm_connector *connector)
 	if (c_conn->connector_type == DRM_MODE_CONNECTOR_DSI)
 		display->queue_cmd_waits = true;
 
+	/* retry an earlier failed power switch unless a new LP is pending */
+	retry_power = c_conn->power_retries &&
+			!msm_property_is_dirty(&c_conn->property_info,
+				&c_state->property_state, CONNECTOR_PROP_LP);
+
 	rc = _sde_connector_update_dirty_properties(connector);
 	if (rc) {
 		SDE_EVT32(connector->base.id, SDE_EVTLOG_ERROR);
 		goto end;
 	}
+
+	if (retry_power)
+		_sde_connector_retry_power(c_conn);
 
 	/* Send VHM commands post BRIGHTNESS updates */
 	if (c_conn->vrr_caps.video_psr_support) {
@@ -1829,6 +1915,7 @@ void sde_connector_helper_bridge_disable(struct drm_connector *connector)
 					connector->base.id, rc);
 			SDE_EVT32(connector->base.id, SDE_EVTLOG_ERROR);
 		}
+		_sde_connector_cancel_power_retry(c_conn);
 	}
 	/* Disable ESD thread */
 	sde_connector_schedule_status_work(connector, false);
@@ -2049,6 +2136,7 @@ void sde_connector_destroy(struct drm_connector *connector)
 
 	/* cancel if any pending esd work */
 	sde_connector_schedule_status_work(connector, false);
+	cancel_delayed_work_sync(&c_conn->power_fail_work);
 
 	if (c_conn->ops.pre_destroy)
 		c_conn->ops.pre_destroy(connector, c_conn->display);
@@ -4479,6 +4567,8 @@ struct drm_connector *sde_connector_init(struct drm_device *dev,
 
 	mutex_init(&c_conn->lock);
 	mutex_init(&c_conn->bl_vrr.bl_lock);
+	INIT_DELAYED_WORK(&c_conn->power_fail_work,
+		sde_connector_power_fail_work);
 
 	rc = drm_connector_attach_encoder(&c_conn->base, encoder);
 	if (rc) {
