@@ -436,6 +436,23 @@ bool btfmcodec_is_valid_cache_avb(struct btfmcodec_data *btfmcodec)
 	return cache_avb;
 }
 
+static bool btfmcodec_has_other_config(struct btfmcodec_data *btfmcodec, int id)
+{
+	struct hwep_configurations *hwep_configs;
+	bool found = false;
+
+	mutex_lock(&btfmcodec->config_lock);
+	list_for_each_entry(hwep_configs, &btfmcodec->config_head, dai_list) {
+		if (hwep_configs->stream_id != id) {
+			found = true;
+			break;
+		}
+	}
+	mutex_unlock(&btfmcodec->config_lock);
+
+	return found;
+}
+
 static int btfmcodec_check_and_cache_configs(struct btfmcodec_data *btfmcodec,
 				   uint32_t sampling_rate, uint32_t direction,
 				   int id, uint8_t codectype)
@@ -676,7 +693,8 @@ static int btfmcodec_configure_i2s(struct btfmcodec_data *btfmcodec, uint8_t id)
 }
 
 int btfmcodec_hwep_prepare(struct btfmcodec_data *btfmcodec, uint32_t sampling_rate,
-			uint32_t direction, int id, bool seamless)
+			uint32_t direction, int id, bool seamless,
+			bool *port_opened)
 {
 	struct hwep_data *hwep_info = btfmcodec->hwep_info;
 	struct hwep_dai_driver *dai_drv = (struct hwep_dai_driver *)
@@ -684,14 +702,21 @@ int btfmcodec_hwep_prepare(struct btfmcodec_data *btfmcodec, uint32_t sampling_r
 	struct btfmcodec_state_machine *state = &btfmcodec->states;
 
 	int ret;
+
+	*port_opened = false;
 	if (dai_drv && dai_drv->dai_ops && dai_drv->dai_ops->hwep_prepare) {
 		ret = dai_drv->dai_ops->hwep_prepare((void *)hwep_info, sampling_rate,
 						      direction, id);
+		/* Caller owns the teardown of the port on failure. */
+		*port_opened = (ret == 0);
 		BTFMCODEC_INFO("%s: hwep info %ld", __func__, hwep_info->flags);
 		if (ret == 0 && test_bit(BTADV_AUDIO_MASTER_CONFIG, &hwep_info->flags)) {
 			ret = btfmcodec_configure_master(btfmcodec, (uint8_t)id);
 			if (ret < 0) {
 				BTFMCODEC_INFO("failed to configure master error %d", ret);
+				if (!seamless &&
+				    !btfmcodec_has_other_config(btfmcodec, id))
+					btfmcodec_set_current_state(state, IDLE);
 			} else {
 				if (seamless == false)
 					btfmcodec_set_current_state(state, BT_Connected);
@@ -703,10 +728,9 @@ int btfmcodec_hwep_prepare(struct btfmcodec_data *btfmcodec, uint32_t sampling_r
 			ret  = btfmcodec_configure_dma(btfmcodec, (uint8_t)id);
 			if (ret < 0) {
 				BTFMCODEC_INFO("failed to configure Codec DMA %d", ret);
-				if (dai_drv && dai_drv->dai_ops &&
-				     dai_drv->dai_ops->hwep_shutdown) {
-					dai_drv->dai_ops->hwep_shutdown((void *)hwep_info, id);
-				}
+				if (!seamless &&
+				    !btfmcodec_has_other_config(btfmcodec, id))
+					btfmcodec_set_current_state(state, IDLE);
 			} else {
 				if (seamless == false)
 					btfmcodec_set_current_state(state, BT_Connected);
@@ -716,7 +740,8 @@ int btfmcodec_hwep_prepare(struct btfmcodec_data *btfmcodec, uint32_t sampling_r
 			ret = btfmcodec_configure_i2s(btfmcodec, (uint8_t)id);
 			if (ret < 0) {
 				BTFMCODEC_INFO("failed to configure Codec I2S %d", ret);
-				if (!seamless)
+				if (!seamless &&
+				    !btfmcodec_has_other_config(btfmcodec, id))
 					btfmcodec_set_current_state(state, IDLE);
 			} else {
 				BTFMCODEC_INFO("I2S configured successfully");
@@ -802,9 +827,15 @@ static int btfmcodec_dai_prepare(struct snd_pcm_substream *substream,
 			coverttostring(btfmcodec_get_current_transport(state)));
 		ret = btfmcodec_notify_usecase_start(btfmcodec, BTADV, (uint8_t)id);
 	} else {
-		ret = btfmcodec_hwep_prepare(btfmcodec, sampling_rate, direction, id, false);
-		if (ret < 0)
+		bool port_opened = false;
+
+		ret = btfmcodec_hwep_prepare(btfmcodec, sampling_rate, direction,
+					     id, false, &port_opened);
+		if (ret < 0) {
+			if (port_opened)
+				btfmcodec_hwep_shutdown(btfmcodec, id, false);
 			btfmcodec_delete_configs(btfmcodec, id);
+		}
 /*		if (ret >= 0) {
 			btfmcodec_check_and_cache_configs(btfmcodec,  sampling_rate, direction,
 						id, *codectype);
@@ -913,25 +944,32 @@ void btfmcodec_wq_hwep_configure(struct work_struct *work)
 		ret = btfmcodec_hwep_startup(btfmcodec);
 		if (ret >= 0)
 			ret = btfmcodec_hwep_hw_params(btfmcodec, bit_width, direction, num_channels);
-		if (ret >= 0)
-			ret = btfmcodec_hwep_prepare(btfmcodec, sample_rate, direction, id, true);
+		if (ret >= 0) {
+			bool port_opened = false;
+
+			ret = btfmcodec_hwep_prepare(btfmcodec, sample_rate,
+						     direction, id, true,
+						     &port_opened);
+			/* Close a failing port only if it was created. */
+			hwep_configs->is_port_opened = port_opened;
+		}
 		if (ret < 0) {
-			hwep_configs->is_port_opened = 1;
 			BTFMCODEC_ERR("failed to configure hwep %d", hwep_configs->stream_id);
 			break;
-		} else {
-			hwep_configs->is_port_opened = 1;
 		}
+		hwep_configs->is_port_opened = 1;
 	}
 
 	if (ret < 0) {
+		int shutdown_ret;
+
 		list_for_each_entry_safe(hwep_configs, tmp, head, dai_list) {
 			if (hwep_configs->is_port_opened) {
 				BTFMCODEC_INFO("shuting down dai id:%d", hwep_configs->stream_id);
-				ret = btfmcodec_hwep_shutdown(btfmcodec, hwep_configs->stream_id,
-								true);
+				shutdown_ret = btfmcodec_hwep_shutdown(btfmcodec,
+						hwep_configs->stream_id, true);
 				hwep_configs->is_port_opened = 0;
-				if (ret < 0) {
+				if (shutdown_ret < 0) {
 					BTFMCODEC_ERR("failed to shutdown master with id %d",
 							hwep_configs->stream_id);
 				}
