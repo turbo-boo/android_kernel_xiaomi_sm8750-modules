@@ -182,6 +182,7 @@ int cam_cci_init(struct v4l2_subdev *sd,
 	if (rc) {
 		CAM_ERR(CAM_CCI, "CCI%d_I2C_M%d CPAS start failed, rc: %d",
 			cci_dev->soc_info.index, master, rc);
+		cci_dev->ref_count--;
 		return rc;
 	}
 
