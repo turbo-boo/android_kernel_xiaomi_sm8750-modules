@@ -120,4 +120,7 @@ typedef struct {
  *    on success, 0; otherwise, negative value on error.
  */
 int syna_tcm_enable_touch_raw(int en);
+
+/* restore normal reports after a resume reset unless raw mode is used */
+int syna_tcm_confirm_report_mode(void);
 #endif

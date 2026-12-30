@@ -195,6 +195,14 @@ typedef struct xiaomi_touch_data {
 	void *notifier_cookie;
 	int panel_event_notifier_tag;
 	int panel_event_notifier_client;
+	/* recovery of a failed resume or report path switch, run on event_wq */
+	bool suspend_requested;
+	bool resume_failed;
+	bool teardown;
+	u8 resume_retries;
+	u8 reinit_retries;
+	struct delayed_work resume_retry_work;
+	struct delayed_work reinit_work;
 #endif
 #ifdef TOUCH_SENSORHUB_SUPPORT
 	bool ssh_status;
@@ -243,6 +251,9 @@ typedef struct hardware_operation {
 #endif
 	int (*set_thermal_temp)(int temp, bool force);
 	void (*touch_dfs_test)(int value);
+	bool (*ic_is_busy)(void);
+	/* screen on with no report path left: reset the IC and restore normal reports */
+	int (*ic_reinit)(int charge_state);
 } hardware_operation_t;
 
 typedef struct xiaomi_touch_driver_param {
@@ -296,6 +307,8 @@ int update_fod_press_status(int value);
 #endif
 struct class *get_xiaomi_touch_class(void);
 int update_palm_sensor_value(int value);
+void update_touch_raw_status(int value);
+void xiaomi_touch_request_reinit(s8 touch_id);
 void *get_raw_data_base(s8 touch_id);
 void notify_raw_data_update(s8 touch_id);
 void add_common_data_to_buf(s8 touch_id, enum common_data_cmd cmd, enum common_data_mode mode, int length, int *data);

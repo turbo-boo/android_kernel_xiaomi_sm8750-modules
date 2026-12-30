@@ -87,15 +87,8 @@ static unsigned char custom_touch_format[] = {
 #define FW_IMAGE_NAME "synaptics/firmware.img"
 #endif
 
-/**
- * @section: RESET_ON_RESUME_DELAY_MS
- *           The delayed time to issue a reset on resume state.
- *           This configuration depends on RESET_ON_RESUME.
- */
-#ifdef RESET_ON_RESUME
-#define RESET_ON_RESUME_DELAY_MS (100)
-#endif
-#define RESET_ON_DELAY_MS (60)
+#define RESET_ON_RESUME_DELAY_MS 100
+#define RESET_ON_DELAY_MS 60
 
 /**
  * @section: CMD_COMPLETION_POLLING_MS
@@ -1237,6 +1230,72 @@ static int syna_dev_enter_lowpwr_sensing(struct syna_tcm *tcm)
 	return 0;
 }
 #endif
+
+/* Reset the controller and wait for it to identify itself, falling back to a sw reset. */
+static int syna_dev_reset(struct syna_tcm *tcm)
+{
+	struct syna_hw_interface *hw_if = tcm->hw_if;
+	unsigned char status = 0;
+	int retval;
+
+	if (!hw_if->ops_hw_reset) {
+		retval = syna_tcm_reset(tcm->tcm_dev);
+		if (retval < 0)
+			LOGE("Fail to do sw reset\n");
+		return retval;
+	}
+
+	/*if irq enabled,event will be read by isr which makes get_event_data error,*/
+	hw_if->ops_enable_irq(hw_if, false);
+	hw_if->ops_hw_reset(hw_if, RESET_ON_DELAY_MS);
+	retval = syna_tcm_get_event_data(tcm->tcm_dev, &status, NULL);
+	LOGI("free input events after hw reset\n");
+	syna_dev_free_input_events(tcm);
+	tcm->fod_finger = false;
+	if ((retval < 0) || (status != REPORT_IDENTIFY)) {
+		LOGE("Fail to complete hw reset, retval = %d, status = 0x%x \n", retval, status);
+		/* try to recover the device by a sw reset */
+		retval = syna_tcm_reset(tcm->tcm_dev);
+		if (retval < 0) {
+			LOGE("Fail to do sw reset\n");
+			return retval;
+		}
+		LOGI("Device recovered by sw reset\n");
+	}
+	hw_if->ops_enable_irq(hw_if, true);
+
+	return 0;
+}
+
+/* Bring up a running controller again; the caller restores the report selection. */
+int syna_dev_reinit(struct syna_tcm *tcm)
+{
+	int retval;
+
+	retval = syna_dev_reset(tcm);
+	if (retval >= 0)
+		retval = syna_dev_set_up_app_fw(tcm);
+	tcm->hw_if->ops_enable_irq(tcm->hw_if, true);
+
+	return retval;
+}
+
+/* Mask the attention IRQ and its wakeup once no response is pending. */
+static void syna_dev_disarm_irq(struct syna_tcm *tcm)
+{
+	struct syna_hw_interface *hw_if = tcm->hw_if;
+
+	if (!hw_if->ops_enable_irq)
+		return;
+	syna_dev_wait_for_cmd_completion(tcm,
+			SUSPEND_CMD_COMPLETION_TIMEOUT_MS);
+	hw_if->ops_enable_irq(hw_if, false);
+	if (tcm->irq_wake) {
+		disable_irq_wake(hw_if->bdata_attn.irq_id);
+		tcm->irq_wake = false;
+	}
+}
+
 /**
  * syna_dev_resume()
  *
@@ -1256,8 +1315,8 @@ static int syna_dev_resume(struct device *dev)
 	struct syna_tcm *tcm = dev_get_drvdata(dev);
 	struct syna_hw_interface *hw_if = tcm->hw_if;
 	struct syna_hw_pct_data *pct;
-	unsigned char status = 0;
 #ifdef POWER_ALIVE_AT_SUSPEND
+	unsigned char status = 0;
 	int time;
 #endif
 	pct = &tcm->hw_if->bdata_pct;
@@ -1312,32 +1371,9 @@ static int syna_dev_resume(struct device *dev)
 	if (!tcm->fod_finger) {
 		LOGI("Do reset on resume\n");
 		syna_pal_sleep_ms(RESET_ON_RESUME_DELAY_MS);
-		if (hw_if->ops_hw_reset) {
-			/*if irq enabled,event will be read by isr which makes get_event_data error,*/
-			hw_if->ops_enable_irq(hw_if, false);
-			hw_if->ops_hw_reset(hw_if, RESET_ON_DELAY_MS);
-			retval = syna_tcm_get_event_data(tcm->tcm_dev, &status, NULL);
-			LOGI("free input events after hw reset\n");
-			syna_dev_free_input_events(tcm);
-			tcm->fod_finger = false;
-			if ((retval < 0) || (status != REPORT_IDENTIFY)) {
-				LOGE("Fail to complete hw reset, retval = %d, status = 0x%x \n", retval, status);
-				/* try to recover the device by a sw reset */
-				retval = syna_tcm_reset(tcm->tcm_dev);
-				if (retval < 0) {
-					LOGE("Fail to do sw reset\n");
-					goto exit;
-				}
-				LOGI("Device recovered by sw reset\n");
-			}
-			hw_if->ops_enable_irq(hw_if, true);
-		} else {
-			retval = syna_tcm_reset(tcm->tcm_dev);
-			if (retval < 0) {
-				LOGE("Fail to do sw reset\n");
-				goto exit;
-			}
-		}
+		retval = syna_dev_reset(tcm);
+		if (retval < 0)
+			goto exit;
 	} else {
 #ifdef POWER_ALIVE_AT_SUSPEND
 		/* enter normal power mode */
@@ -1381,17 +1417,28 @@ static int syna_dev_resume(struct device *dev)
 		goto exit;
 	}
 #ifdef TOUCH_THP_SUPPORT
-	if (tcm->enable_touch_raw == 0)
-		syna_tcm_enable_touch_raw(0);
+	/* report the panel as resumed only with a usable input path */
+	retval = syna_tcm_confirm_report_mode();
+	if (retval < 0) {
+		LOGE("Fail to restore normal touch report on resume\n");
+		goto exit;
+	}
 #endif
 	retval = 0;
 	LOGI("Device resumed (pwr_state:%d)\n", tcm->pwr_state);
 
 exit:
 	tcm->slept_in_early_suspend = false;
+	tcm->resume_failed = retval < 0;
 	if (retval < 0) {
 		LOGE("Fail to resume device, retval = %d\n", retval);
 		tcm->pwr_state = PWR_OFF;
+		/* a held FOD finger would keep every retry off the reset path */
+		if (tcm->fod_finger) {
+			syna_pal_mutex_lock(&tcm->tp_event_mutex);
+			syna_touch_fod_up_event(tcm);
+			syna_pal_mutex_unlock(&tcm->tp_event_mutex);
+		}
 	} else {
 		tcm->pwr_state = PWR_ON;
 	}
@@ -1422,8 +1469,13 @@ static int syna_dev_suspend(struct device *dev)
 
 	pct = &tcm->hw_if->bdata_pct;
 	/* exit directly if device is already in suspend state */
-	if (tcm->pwr_state != PWR_ON)
+	if (tcm->pwr_state != PWR_ON) {
+		/* a failed resume leaves the IRQ armed: disarm it unless gestures are set up */
+		if (tcm->resume_failed && tcm->pwr_state == PWR_OFF)
+			syna_dev_disarm_irq(tcm);
+		tcm->resume_failed = false;
 		return 0;
+	}
 
 	LOGI("Prepare to suspend device\n");
 
@@ -1457,15 +1509,8 @@ static int syna_dev_suspend(struct device *dev)
 	irq_disabled = true;
 #endif
 	/* disable irq */
-	if (irq_disabled && (hw_if->ops_enable_irq)) {
-		syna_dev_wait_for_cmd_completion(tcm,
-				SUSPEND_CMD_COMPLETION_TIMEOUT_MS);
-		hw_if->ops_enable_irq(hw_if, false);
-		if (tcm->irq_wake) {
-			disable_irq_wake(hw_if->bdata_attn.irq_id);
-			tcm->irq_wake = false;
-		}
-	}
+	if (irq_disabled)
+		syna_dev_disarm_irq(tcm);
 
 #ifdef CONFIG_TOUCH_FACTORY_BUILD
 	if (pct->pinctrl) {

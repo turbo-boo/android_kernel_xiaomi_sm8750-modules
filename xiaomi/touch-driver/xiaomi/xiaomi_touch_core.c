@@ -4,6 +4,7 @@
  * Confidential and Proprietary - Xiaomi, Inc.
  */
 #include <linux/platform_device.h>
+#include <linux/delay.h>
 #include <linux/slab.h>
 #include <linux/mm.h>
 #include <linux/of.h>
@@ -560,9 +561,24 @@ void unregister_touch_panel(s8 touch_id)
 EXPORT_SYMBOL_GPL(unregister_touch_panel);
 
 #if defined(CONFIG_DRM)
-static void xiaomi_touch_resume_work(struct work_struct *work)
+#define XIAOMI_TOUCH_MAX_RETRIES 3
+#define XIAOMI_TOUCH_RETRY_DELAY_MS 500
+
+static bool xiaomi_touch_ic_busy(xiaomi_touch_driver_param_t *xiaomi_touch_driver_param)
 {
-	xiaomi_touch_data_t *xiaomi_touch_data = container_of(work, xiaomi_touch_data_t, resume_work);
+	return xiaomi_touch_driver_param->hardware_operation.ic_is_busy &&
+		xiaomi_touch_driver_param->hardware_operation.ic_is_busy();
+}
+
+static void xiaomi_touch_queue_retry(xiaomi_touch_data_t *xiaomi_touch_data, struct delayed_work *work)
+{
+	if (!READ_ONCE(xiaomi_touch_data->teardown) && !READ_ONCE(xiaomi_touch_data->suspend_requested))
+		queue_delayed_work(xiaomi_touch_data->event_wq, work,
+				msecs_to_jiffies(XIAOMI_TOUCH_RETRY_DELAY_MS));
+}
+
+static void xiaomi_touch_resume(xiaomi_touch_data_t *xiaomi_touch_data)
+{
 	s8 touch_id = xiaomi_touch_data->touch_id;
 	xiaomi_touch_driver_param_t *xiaomi_touch_driver_param = get_xiaomi_touch_driver_param(touch_id);
 	int ret = 0;
@@ -571,10 +587,15 @@ static void xiaomi_touch_resume_work(struct work_struct *work)
 #endif
 
 	LOG_INFO("touch id %d enter", touch_id);
-	if (!xiaomi_touch_data || !xiaomi_touch_driver_param)
+	if (!xiaomi_touch_driver_param)
 		return;
 	if (!xiaomi_touch_data->is_suspend) {
 		LOG_ERROR("touch id %d is resume, stop resume", touch_id);
+		return;
+	}
+	/* a firmware update owns the bus: wait for it without spending a retry */
+	if (xiaomi_touch_ic_busy(xiaomi_touch_driver_param)) {
+		xiaomi_touch_queue_retry(xiaomi_touch_data, &xiaomi_touch_data->resume_retry_work);
 		return;
 	}
 	XIAOMI_TOUCH_UTC_PRINT("");
@@ -584,10 +605,17 @@ static void xiaomi_touch_resume_work(struct work_struct *work)
 	if (xiaomi_touch_driver_param->hardware_operation.ic_resume_suspend) {
 		ret = xiaomi_touch_driver_param->hardware_operation.ic_resume_suspend(true, xiaomi_get_gesture_type(touch_id));
 		if (ret < 0) {
-			LOG_ERROR("touch id %d resume failed, ret %d", touch_id, ret);
+			LOG_ERROR("touch id %d resume failed, ret %d, retried %d", touch_id, ret,
+					xiaomi_touch_data->resume_retries);
+			xiaomi_touch_data->resume_failed = true;
+			if (xiaomi_touch_data->resume_retries < XIAOMI_TOUCH_MAX_RETRIES) {
+				xiaomi_touch_data->resume_retries++;
+				xiaomi_touch_queue_retry(xiaomi_touch_data, &xiaomi_touch_data->resume_retry_work);
+			}
 			return;
 		}
 	}
+	xiaomi_touch_data->resume_failed = false;
 #ifdef TOUCH_THP_SUPPORT
 	add_common_data_to_buf(touch_id, SET_CUR_VALUE, Touch_Suspend, 1, &value);
 	add_common_data_to_buf(touch_id, SET_CUR_VALUE, THP_HAL_CHARGING_STATUS, 1, &xiaomi_touch.charging_status);
@@ -599,6 +627,50 @@ static void xiaomi_touch_resume_work(struct work_struct *work)
 	xiaomi_touch_data->is_suspend = false;
 	/* other resume to do */
 
+}
+
+static void xiaomi_touch_resume_work(struct work_struct *work)
+{
+	xiaomi_touch_data_t *xiaomi_touch_data = container_of(work, xiaomi_touch_data_t, resume_work);
+
+	xiaomi_touch_data->resume_retries = 0;
+	xiaomi_touch_resume(xiaomi_touch_data);
+}
+
+static void xiaomi_touch_resume_retry_work(struct work_struct *work)
+{
+	xiaomi_touch_data_t *xiaomi_touch_data =
+		container_of(to_delayed_work(work), xiaomi_touch_data_t, resume_retry_work);
+
+	if (!READ_ONCE(xiaomi_touch_data->suspend_requested))
+		xiaomi_touch_resume(xiaomi_touch_data);
+}
+
+static void xiaomi_touch_reinit_work(struct work_struct *work)
+{
+	xiaomi_touch_data_t *xiaomi_touch_data =
+		container_of(to_delayed_work(work), xiaomi_touch_data_t, reinit_work);
+	s8 touch_id = xiaomi_touch_data->touch_id;
+	xiaomi_touch_driver_param_t *xiaomi_touch_driver_param = get_xiaomi_touch_driver_param(touch_id);
+	int ret;
+
+	/* suspend and resume reinitialize the IC themselves */
+	if (!xiaomi_touch_driver_param || !xiaomi_touch_driver_param->hardware_operation.ic_reinit ||
+			xiaomi_touch_data->is_suspend || READ_ONCE(xiaomi_touch_data->suspend_requested) ||
+			READ_ONCE(xiaomi_touch_data->teardown))
+		return;
+	if (xiaomi_touch_ic_busy(xiaomi_touch_driver_param)) {
+		xiaomi_touch_queue_retry(xiaomi_touch_data, &xiaomi_touch_data->reinit_work);
+		return;
+	}
+	ret = xiaomi_touch_driver_param->hardware_operation.ic_reinit(xiaomi_touch.charging_status);
+	if (ret < 0) {
+		LOG_ERROR("touch id %d reinit failed, ret %d", touch_id, ret);
+		if (xiaomi_touch_data->reinit_retries < XIAOMI_TOUCH_MAX_RETRIES) {
+			xiaomi_touch_data->reinit_retries++;
+			xiaomi_touch_queue_retry(xiaomi_touch_data, &xiaomi_touch_data->reinit_work);
+		}
+	}
 }
 
 static void xiaomi_touch_suspend_work(struct work_struct *work)
@@ -619,8 +691,17 @@ static void xiaomi_touch_suspend_work(struct work_struct *work)
 	if (!xiaomi_touch_data || !xiaomi_touch_driver_param)
 		return;
 	if (xiaomi_touch_data->is_suspend) {
-		LOG_ERROR("touch id %d is suspend, stop suspend", touch_id);
-		return;
+		if (!xiaomi_touch_data->resume_failed) {
+			LOG_ERROR("touch id %d is suspend, stop suspend", touch_id);
+			return;
+		}
+		/* gesture wakeup is not set up: reinitialize once, else leave the IC to the next resume */
+		if (xiaomi_get_gesture_type(touch_id) && !xiaomi_touch_ic_busy(xiaomi_touch_driver_param) &&
+				xiaomi_touch_driver_param->hardware_operation.ic_resume_suspend &&
+				xiaomi_touch_driver_param->hardware_operation.ic_resume_suspend(true,
+					xiaomi_get_gesture_type(touch_id)) < 0)
+			LOG_ERROR("touch id %d reinit for gesture wakeup failed", touch_id);
+		xiaomi_touch_data->resume_failed = false;
 	}
 	XIAOMI_TOUCH_UTC_PRINT("");
 	if (xiaomi_touch_driver_param->hardware_operation.ic_resume_suspend) {
@@ -689,6 +770,7 @@ static void xiaomi_drm_panel_notifier_callback(enum panel_event_notifier_tag tag
 		struct panel_event_notification *notification, void *client_data)
 {
 	long touch_id = (long)client_data;
+
 	if (!notification || IS_TOUCH_ID_INVALID(touch_id)) {
 		LOG_ERROR("Invalid data. notification %p, touch_id %ld", notification, touch_id);
 		return;
@@ -799,7 +881,14 @@ void schedule_resume_suspend_work(s8 touch_id, bool resume_work)
 		LOG_ERROR("xiaomi_touch_data is NULL!");
 		return;
 	}
+	if (READ_ONCE(xiaomi_touch_data->teardown))
+		return;
 
+	WRITE_ONCE(xiaomi_touch_data->suspend_requested, !resume_work);
+	/* drop pending recovery before the flush so it cannot outlive this request */
+	cancel_delayed_work(&xiaomi_touch_data->resume_retry_work);
+	if (!resume_work)
+		cancel_delayed_work(&xiaomi_touch_data->reinit_work);
 	flush_workqueue(xiaomi_touch_data->event_wq);
 	if (resume_work) {
 		queue_work_result = queue_work(xiaomi_touch_data->event_wq, &xiaomi_touch_data->resume_work);
@@ -814,6 +903,19 @@ void schedule_resume_suspend_work(s8 touch_id, bool resume_work)
 #endif
 }
 EXPORT_SYMBOL_GPL(schedule_resume_suspend_work);
+
+void xiaomi_touch_request_reinit(s8 touch_id)
+{
+#if defined(CONFIG_DRM)
+	xiaomi_touch_data_t *xiaomi_touch_data = get_xiaomi_touch_data(touch_id);
+
+	if (!xiaomi_touch_data || READ_ONCE(xiaomi_touch_data->teardown))
+		return;
+	xiaomi_touch_data->reinit_retries = 0;
+	queue_delayed_work(xiaomi_touch_data->event_wq, &xiaomi_touch_data->reinit_work, 0);
+#endif
+}
+EXPORT_SYMBOL_GPL(xiaomi_touch_request_reinit);
 
 /**
  * this function must be called after register_touch_panel()
@@ -831,6 +933,8 @@ void xiaomi_register_panel_notifier(struct device *dev, s8 touch_id,
 	INIT_DELAYED_WORK(&xiaomi_touch_data->panel_notifier_register_work, xiaomi_register_panel_notifier_work);
 	INIT_WORK(&xiaomi_touch_data->suspend_work, xiaomi_touch_suspend_work);
 	INIT_WORK(&xiaomi_touch_data->resume_work, xiaomi_touch_resume_work);
+	INIT_DELAYED_WORK(&xiaomi_touch_data->resume_retry_work, xiaomi_touch_resume_retry_work);
+	INIT_DELAYED_WORK(&xiaomi_touch_data->reinit_work, xiaomi_touch_reinit_work);
 	schedule_delayed_work(&xiaomi_touch_data->panel_notifier_register_work, msecs_to_jiffies(0));
 #endif
 }
@@ -842,9 +946,9 @@ void xiaomi_unregister_panel_notifier(struct device *dev, s8 touch_id)
 	xiaomi_touch_data_t *xiaomi_touch_data = get_xiaomi_touch_data(touch_id);
 	if (xiaomi_touch_data == NULL)
 		return;
+	/* stop requeueing, then drain the registration, the notifier and the works in turn */
+	WRITE_ONCE(xiaomi_touch_data->teardown, true);
 	cancel_delayed_work_sync(&xiaomi_touch_data->panel_notifier_register_work);
-	cancel_work_sync(&xiaomi_touch_data->suspend_work);
-	cancel_work_sync(&xiaomi_touch_data->resume_work);
 
 #if defined(TOUCH_PLATFORM_XRING)
 	if (!IS_ERR(xiaomi_touch_data->notifier_cookie))
@@ -855,6 +959,10 @@ void xiaomi_unregister_panel_notifier(struct device *dev, s8 touch_id)
 		panel_event_notifier_unregister(xiaomi_touch_data->notifier_cookie);
 #endif
 #endif
+	cancel_work_sync(&xiaomi_touch_data->suspend_work);
+	cancel_work_sync(&xiaomi_touch_data->resume_work);
+	cancel_delayed_work_sync(&xiaomi_touch_data->resume_retry_work);
+	cancel_delayed_work_sync(&xiaomi_touch_data->reinit_work);
 #endif
 }
 EXPORT_SYMBOL_GPL(xiaomi_unregister_panel_notifier);

@@ -479,6 +479,8 @@ struct syna_tcm {
 	int palm_sensor_enable;
 	int palm_enable_status;
 	bool fod_finger;
+	/* the last resume failed and left the IRQ armed */
+	bool resume_failed;
 	/* result of the fingerprint authentication, 0 on success */
 	int fingerprint_authstate;
 	int charger_connected;
@@ -550,6 +552,7 @@ void syna_touch_fod_down_event(struct syna_tcm *tcm, int fod_x, int fod_y, int f
 void syna_touch_fod_up_event(struct syna_tcm *tcm);
 void syna_dev_wait_for_cmd_completion(struct syna_tcm *tcm,
 		unsigned int timeout_ms);
+int syna_dev_reinit(struct syna_tcm *tcm);
 /* end add by xiaomi */
 
 

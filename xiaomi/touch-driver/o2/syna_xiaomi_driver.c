@@ -514,6 +514,58 @@ static char syna_tcm_touch_vendor_read(void)
 }
 
 #ifdef TOUCH_THP_SUPPORT
+/* serializes report path switches; report_path_lost means no path is confirmed */
+static DEFINE_MUTEX(report_mode_mutex);
+static bool report_path_lost;
+
+/* Caller holds report_mode_mutex. Returns the first error. */
+static int syna_tcm_set_report_mode(struct syna_tcm *tcm_hcd, bool raw)
+{
+	struct tcm_dev *tcm_dev = tcm_hcd->tcm_dev;
+	int retval = 0;
+	int ret;
+
+	if (raw) {
+		/* stop normal reports first so that input is never reported twice */
+		retval = syna_tcm_enable_report(tcm_dev, REPORT_TOUCH, false);
+		if (retval >= 0)
+			retval = syna_tcm_enable_report(tcm_dev, REPORT_THP, true);
+		if (retval >= 0) {
+			tcm_hcd->enable_touch_raw = true;
+			report_path_lost = false;
+			retval = 0;
+			goto exit;
+		}
+		LOGE("failed to start touch raw, restore normal report, retval = %d\n", retval);
+	}
+
+	/* a timed out command may still take effect, so always send both */
+	tcm_hcd->enable_touch_raw = false;
+	ret = syna_tcm_enable_report(tcm_dev, REPORT_THP, false);
+	if (ret < 0) {
+		LOGE("failed to disable touch raw, retval = %d\n", ret);
+		if (!retval)
+			retval = ret;
+	}
+	ret = syna_tcm_enable_report(tcm_dev, REPORT_TOUCH, true);
+	report_path_lost = ret < 0;
+	if (ret < 0) {
+		LOGE("failed to enable LBP, retval = %d\n", ret);
+		if (!retval)
+			retval = ret;
+	}
+
+exit:
+	update_touch_raw_status(tcm_hcd->enable_touch_raw);
+	return retval;
+}
+
+static void syna_tcm_check_report_path(struct syna_tcm *tcm_hcd)
+{
+	if (READ_ONCE(report_path_lost) && tcm_hcd->pwr_state == PWR_ON)
+		xiaomi_touch_request_reinit(TOUCH_ID);
+}
+
 int syna_tcm_enable_touch_raw(int en)
 {
 	int retval;
@@ -524,22 +576,28 @@ int syna_tcm_enable_touch_raw(int en)
 		LOGE("tcm hcd is null\n");
 		return -EINVAL;
 	}
-	tcm_hcd->enable_touch_raw = en;
-	if (en) {
-		retval = syna_tcm_enable_report(tcm_hcd->tcm_dev, REPORT_TOUCH, !en);
-		if (retval < 0)
-			LOGE("failed to disable LBP, en = %d, retval = %d\n", en, retval);
-		retval = syna_tcm_enable_report(tcm_hcd->tcm_dev, REPORT_THP, en);
-		if (retval < 0)
-			LOGE("failed to enable touch raw, en = %d, retval = %d\n", en, retval);
-	} else {
-		retval = syna_tcm_enable_report(tcm_hcd->tcm_dev, REPORT_THP, en);
-		if (retval < 0)
-			LOGE("failed to disable touch raw, en = %d, retval = %d\n", en, retval);
-		retval = syna_tcm_enable_report(tcm_hcd->tcm_dev, REPORT_TOUCH, !en);
-		if (retval < 0)
-			LOGE("failed to enable LBP, en = %d, retval = %d\n", en, retval);
+
+	mutex_lock(&report_mode_mutex);
+	retval = syna_tcm_set_report_mode(tcm_hcd, en);
+	mutex_unlock(&report_mode_mutex);
+	syna_tcm_check_report_path(tcm_hcd);
+
+	return retval;
+}
+
+/* A resume reset drops the report selection; normal mode must get its reports back. */
+int syna_tcm_confirm_report_mode(void)
+{
+	struct syna_tcm *tcm_hcd = tcm;
+	int retval = 0;
+
+	mutex_lock(&report_mode_mutex);
+	if (!tcm_hcd->enable_touch_raw) {
+		syna_tcm_set_report_mode(tcm_hcd, false);
+		if (report_path_lost)
+			retval = -EIO;
 	}
+	mutex_unlock(&report_mode_mutex);
 
 	return retval;
 }
@@ -1465,6 +1523,46 @@ static void syna_tcm_set_charge_state(int state)
 	}
 }
 
+static bool syna_tcm_is_busy(void)
+{
+	return tcm && ATOMIC_GET(tcm->tcm_dev->firmware_flashing);
+}
+
+#ifdef TOUCH_THP_SUPPORT
+/* Screen on with both report paths down: reset the IC and bring normal reports back. */
+static int syna_tcm_reinit(int charge_state)
+{
+	struct syna_tcm *tcm_hcd = tcm;
+	bool reset;
+	int retval = 0;
+
+	if (!tcm_hcd || !tcm_hcd->tp_probe_success)
+		return 0;
+
+	mutex_lock(&report_mode_mutex);
+	/* a later switch may have restored a path, and trusted touch owns the bus */
+	reset = report_path_lost && tcm_hcd->pwr_state == PWR_ON;
+#ifdef CONFIG_TRUSTED_TOUCH
+	reset = reset && !xiaomi_driver_data.tui_process;
+#endif
+	if (reset) {
+		retval = syna_dev_reinit(tcm_hcd);
+		if (retval >= 0) {
+			syna_tcm_set_report_mode(tcm_hcd, false);
+			retval = report_path_lost ? -EIO : 0;
+		}
+	}
+	mutex_unlock(&report_mode_mutex);
+
+	if (reset && !retval) {
+		syna_set_ic_mode(SET_BASE_REFRESH_INTERVAL_TIME, NULL);
+		syna_tcm_set_charge_state(charge_state);
+	}
+
+	return retval;
+}
+#endif
+
 static void syna_tcm_set_cur_value(int mode, int *value)
 {
 	struct syna_tcm *tcm_hcd = tcm;
@@ -1904,6 +2002,7 @@ void syna_xiaomi_touch_probe(struct syna_tcm *syna_tcm)
 
 	memset(&hardware_operation, 0, sizeof(hardware_operation_t));
 	hardware_operation.ic_resume_suspend = syna_tcm_resume_suspend;
+	hardware_operation.ic_is_busy = syna_tcm_is_busy;
 	hardware_operation.ic_self_test = syna_ic_self_test;
 	hardware_operation.ic_data_collect = NULL;
 	hardware_operation.ic_get_lockdown_info = syna_tcm_lockdown_info_read;
@@ -1924,6 +2023,7 @@ void syna_xiaomi_touch_probe(struct syna_tcm *syna_tcm)
 	hardware_operation.touch_log_level_control = syna_tcm_touch_log_level_control;
 #ifdef TOUCH_THP_SUPPORT
 	hardware_operation.enable_touch_raw = syna_tcm_enable_touch_raw;
+	hardware_operation.ic_reinit = syna_tcm_reinit;
 #ifdef TOUCH_THP_DEBUG
 	hardware_operation.htc_ic_setModeValue = syna_htc_ic_setModeValue;
 	hardware_operation.htc_ic_getModeValue = syna_htc_ic_getModeValue;

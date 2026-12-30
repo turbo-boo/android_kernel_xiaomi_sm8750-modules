@@ -123,6 +123,12 @@ int update_palm_sensor_value(int value)
 }
 EXPORT_SYMBOL_GPL(update_palm_sensor_value);
 
+void update_touch_raw_status(int value)
+{
+	is_enable_touchraw = value;
+}
+EXPORT_SYMBOL_GPL(update_touch_raw_status);
+
 struct class *get_xiaomi_touch_class(void)
 {
 	return xiaomi_touch_class;
@@ -282,10 +288,14 @@ CREATE_ATTR(enable_touch_raw, {
 		if (sscanf(buf, "%d", &input) < 0)
 			return -EINVAL;
 		LOG_ERROR("enable touch raw %d", input);
-		if (xiaomi_touch_driver_param && xiaomi_touch_driver_param->hardware_operation.enable_touch_raw)
-			xiaomi_touch_driver_param->hardware_operation.enable_touch_raw(input);
+		if (xiaomi_touch_driver_param && xiaomi_touch_driver_param->hardware_operation.enable_touch_raw) {
+			/* the driver publishes the path it actually switched to */
+			if (xiaomi_touch_driver_param->hardware_operation.enable_touch_raw(input) < 0)
+				return -EIO;
+		} else {
+			is_enable_touchraw = input;
+		}
 
-		is_enable_touchraw = input;
 		return count;
 	});
 
