@@ -1285,6 +1285,8 @@ ucfg_scan_suspend_handler(struct wlan_objmgr_psoc *psoc, void *arg)
 		wlan_objmgr_pdev_release_ref(pdev, WLAN_SCAN_ID);
 		if (QDF_IS_STATUS_ERROR(status)) {
 			scm_err("failed to cancel scan for pdev_id %d", i);
+			/* PMO skips the failed component during rollback. */
+			wlan_scan_psoc_set_enable(psoc, REASON_SUSPEND);
 			return status;
 		}
 	}
