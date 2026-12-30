@@ -315,6 +315,9 @@ static int syna_ic_self_test(char *type, int *result)
 	int retval = 0;
 	char *self_test_data = NULL;
 	struct syna_tcm *tcm_hcd = tcm;
+#ifdef TOUCH_THP_SUPPORT
+	bool was_raw;
+#endif
 
 	if (!tcm_hcd)
 		return 0;
@@ -333,11 +336,12 @@ static int syna_ic_self_test(char *type, int *result)
 		}
 
 #ifdef TOUCH_THP_SUPPORT
-	syna_tcm_enable_touch_raw(0);
+		was_raw = tcm_hcd->enable_touch_raw;
+		syna_tcm_enable_touch_raw(0);
 #endif
 		retval = tcm_hcd->testing_xiaomi_self_test(self_test_data);
 #ifdef TOUCH_THP_SUPPORT
-	syna_tcm_enable_touch_raw(1);
+		syna_tcm_enable_touch_raw(was_raw);
 #endif
 		if (!retval) {
 			LOGE("self test failed, retval = %d\n", retval);
