@@ -9630,6 +9630,7 @@ static void dsi_display_panel_id_notification(struct dsi_display *display)
 int dsi_display_enable(struct dsi_display *display)
 {
 	int rc = 0;
+	int attempt;
 	struct dsi_display_mode *mode;
 #ifdef MI_DISPLAY_MODIFY
 	struct dsi_panel *panel;
@@ -9765,7 +9766,13 @@ int dsi_display_enable(struct dsi_display *display)
 			mode->mi_timing.ddic_min_refresh_rate);
 		SDE_ATRACE_BEGIN(trace_buf);
 #endif
-		rc = dsi_panel_switch(display->panel);
+		/* a failed switch records no state, so it is safe to resend */
+		for (attempt = 0; attempt < 3; attempt++) {
+			rc = dsi_panel_switch(display->panel);
+			/* a timed out DMA may still be running, leave it to recovery */
+			if (!rc || rc == -ETIMEDOUT)
+				break;
+		}
 #ifdef MI_DISPLAY_MODIFY
 		SDE_ATRACE_END(trace_buf);
 #endif

@@ -13,6 +13,7 @@
 #include <video/mipi_display.h>
 
 #include "dsi_panel.h"
+#include "dsi_ctrl.h"
 #include "dsi_ctrl_hw.h"
 #include "dsi_parser.h"
 #include "sde_dbg.h"
@@ -501,6 +502,7 @@ static int dsi_panel_tx_cmd_set(struct dsi_panel *panel,
 	ssize_t len;
 	struct dsi_cmd_desc *cmds;
 	u32 count;
+	u32 ctrl_flags = 0;
 	enum dsi_cmd_set_state state;
 	struct dsi_display_mode *mode;
 
@@ -508,6 +510,20 @@ static int dsi_panel_tx_cmd_set(struct dsi_panel *panel,
 		return -EINVAL;
 
 	mode = panel->cur_mode;
+
+	/* the applied timing state depends on these actually reaching the panel */
+	switch (type) {
+	case DSI_CMD_SET_TIMING_SWITCH:
+#ifdef MI_DISPLAY_MODIFY
+	case DSI_CMD_SET_MI_TIMING_SWITCH_FROM_AUTO:
+	case DSI_CMD_SET_MI_TIMING_SWITCH_FROM_SKIP:
+	case DSI_CMD_SET_MI_TIMING_SWITCH_FROM_NORMAL:
+#endif
+		ctrl_flags = DSI_CTRL_CMD_CHECK_DONE;
+		break;
+	default:
+		break;
+	}
 
 	cmds = mode->priv_info->cmd_sets[type].cmds;
 	count = mode->priv_info->cmd_sets[type].count;
@@ -521,7 +537,7 @@ static int dsi_panel_tx_cmd_set(struct dsi_panel *panel,
 	}
 
 	for (i = 0; i < count; i++) {
-		cmds->ctrl_flags = 0;
+		cmds->ctrl_flags = ctrl_flags;
 
 		if (state == DSI_CMD_SET_STATE_LP)
 			cmds->msg.flags |= MIPI_DSI_MSG_USE_LPM;
