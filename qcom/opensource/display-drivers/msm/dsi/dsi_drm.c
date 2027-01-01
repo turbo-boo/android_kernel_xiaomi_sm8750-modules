@@ -204,6 +204,7 @@ static int dsi_bridge_attach(struct drm_bridge *bridge,
 static void dsi_bridge_pre_enable(struct drm_bridge *bridge)
 {
 	int rc = 0;
+	bool dms_failed = false;
 	struct dsi_bridge *c_bridge = to_dsi_bridge(bridge);
 #ifdef MI_DISPLAY_MODIFY
 	struct dsi_display *display;
@@ -255,7 +256,11 @@ static void dsi_bridge_pre_enable(struct drm_bridge *bridge)
 	if (rc) {
 		DSI_ERR("[%d] DSI display enable failed, rc=%d\n",
 				c_bridge->id, rc);
-		(void)dsi_display_unprepare(c_bridge->display);
+		/* DMS runs on a live link, which panel recovery still needs */
+		if (c_bridge->dsi_mode.dsi_mode_flags & DSI_MODE_FLAG_DMS)
+			dms_failed = true;
+		else
+			(void)dsi_display_unprepare(c_bridge->display);
 	}
 	SDE_ATRACE_END("dsi_display_enable");
 
@@ -265,6 +270,10 @@ static void dsi_bridge_pre_enable(struct drm_bridge *bridge)
 									rc);
 #ifdef MI_DISPLAY_MODIFY
 	sde_connector_update_panel_dead(display->drm_conn, !display->panel->panel_initialized);
+	/* userspace power cycles the panel on PANEL_DEAD */
+	if (dms_failed)
+		_sde_connector_report_panel_dead(
+				to_sde_connector(display->drm_conn), true);
 #endif
 }
 
