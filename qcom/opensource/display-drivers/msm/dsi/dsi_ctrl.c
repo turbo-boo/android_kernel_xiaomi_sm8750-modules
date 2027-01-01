@@ -375,9 +375,10 @@ dsi_ctrl_get_aspace(struct dsi_ctrl *dsi_ctrl,
 	return msm_gem_smmu_address_space_get(dsi_ctrl->drm_dev, domain);
 }
 
-static void dsi_ctrl_dma_cmd_wait_for_done(struct dsi_ctrl *dsi_ctrl)
+static int dsi_ctrl_dma_cmd_wait_for_done(struct dsi_ctrl *dsi_ctrl)
 {
 	int ret = 0;
+	int rc = 0;
 	u32 status;
 	u32 mask = DSI_CMD_MODE_DMA_DONE;
 	struct dsi_ctrl_hw_ops dsi_hw_ops;
@@ -401,26 +402,29 @@ static void dsi_ctrl_dma_cmd_wait_for_done(struct dsi_ctrl *dsi_ctrl)
 			SDE_EVT32(dsi_ctrl->cell_index, SDE_EVTLOG_ERROR);
 			DSI_CTRL_ERR(dsi_ctrl,
 					"Command transfer failed\n");
+			rc = -ETIMEDOUT;
 		}
 		dsi_ctrl_disable_status_interrupt(dsi_ctrl,
 					DSI_SINT_CMD_MODE_DMA_DONE);
 	}
 	SDE_EVT32(dsi_ctrl->cell_index, SDE_EVTLOG_FUNC_EXIT);
 
+	return rc;
 }
 
 /**
  * dsi_ctrl_clear_dma_status -   API to clear DMA status
  * @dsi_ctrl:                   DSI controller handle.
  */
-static void dsi_ctrl_clear_dma_status(struct dsi_ctrl *dsi_ctrl)
+static int dsi_ctrl_clear_dma_status(struct dsi_ctrl *dsi_ctrl)
 {
 	struct dsi_ctrl_hw_ops dsi_hw_ops;
 	u32 status = 0;
+	int rc = 0;
 
 	if (!dsi_ctrl) {
 		DSI_CTRL_ERR(dsi_ctrl, "Invalid params\n");
-		return;
+		return -EINVAL;
 	}
 
 
@@ -430,26 +434,31 @@ static void dsi_ctrl_clear_dma_status(struct dsi_ctrl *dsi_ctrl)
 
 	status = dsi_hw_ops.poll_dma_status(&dsi_ctrl->hw);
 	SDE_EVT32(dsi_ctrl->cell_index, SDE_EVTLOG_FUNC_ENTRY, status);
+	if (!(status & DSI_CMD_MODE_DMA_DONE))
+		rc = -ETIMEDOUT;
 
 	status |= (DSI_CMD_MODE_DMA_DONE | DSI_BTA_DONE);
 	dsi_hw_ops.clear_interrupt_status(&dsi_ctrl->hw, status);
 
 	mutex_unlock(&dsi_ctrl->ctrl_lock);
+
+	return rc;
 }
 
-static void dsi_ctrl_post_cmd_transfer(struct dsi_ctrl *dsi_ctrl)
+static int dsi_ctrl_post_cmd_transfer(struct dsi_ctrl *dsi_ctrl)
 {
 	struct dsi_ctrl_hw_ops dsi_hw_ops = dsi_ctrl->hw.ops;
+	int rc = 0;
 
 	SDE_EVT32(SDE_EVTLOG_FUNC_ENTRY, dsi_ctrl->cell_index, dsi_ctrl->pending_cmd_flags);
 
 	/* In case of broadcast messages, we poll on the slave controller. */
 	if ((dsi_ctrl->pending_cmd_flags & DSI_CTRL_CMD_BROADCAST) &&
 			!(dsi_ctrl->pending_cmd_flags & DSI_CTRL_CMD_BROADCAST_MASTER)) {
-		dsi_ctrl_clear_dma_status(dsi_ctrl);
+		rc = dsi_ctrl_clear_dma_status(dsi_ctrl);
 	} else if (!(dsi_ctrl->pending_cmd_flags & DSI_CTRL_CMD_READ)) {
 		/* Wait for read command transfer to complete is done in dsi_message_rx. */
-		dsi_ctrl_dma_cmd_wait_for_done(dsi_ctrl);
+		rc = dsi_ctrl_dma_cmd_wait_for_done(dsi_ctrl);
 	}
 
 	mutex_lock(&dsi_ctrl->ctrl_lock);
@@ -461,6 +470,8 @@ static void dsi_ctrl_post_cmd_transfer(struct dsi_ctrl *dsi_ctrl)
 	mutex_unlock(&dsi_ctrl->ctrl_lock);
 
 	dsi_ctrl_transfer_cleanup(dsi_ctrl);
+
+	return rc;
 }
 
 static void dsi_ctrl_post_cmd_transfer_work(struct work_struct *work)
@@ -3660,16 +3671,19 @@ void dsi_ctrl_transfer_cleanup(struct dsi_ctrl *dsi_ctrl)
  * resources. Depending on the controller flags, this check is either
  * scheduled on the same thread or queued.
  *
+ * Return: -ETIMEDOUT if a synchronous DMA transfer did not complete.
  */
-void dsi_ctrl_transfer_unprepare(struct dsi_ctrl *dsi_ctrl, u32 flags)
+int dsi_ctrl_transfer_unprepare(struct dsi_ctrl *dsi_ctrl, u32 flags)
 {
+	int rc = 0;
+
 	if (!dsi_ctrl)
-		return;
+		return -EINVAL;
 
 	dsi_ctrl->pending_cmd_flags = flags;
 
 	if (!(flags & DSI_CTRL_CMD_LAST_COMMAND))
-		return;
+		return rc;
 
 	SDE_EVT32(SDE_EVTLOG_FUNC_ENTRY, dsi_ctrl->cell_index, flags);
 
@@ -3678,8 +3692,32 @@ void dsi_ctrl_transfer_unprepare(struct dsi_ctrl *dsi_ctrl, u32 flags)
 		queue_work(dsi_ctrl->post_cmd_tx_workq, &dsi_ctrl->post_cmd_tx_work);
 	} else {
 		dsi_ctrl->post_tx_queued = false;
-		dsi_ctrl_post_cmd_transfer(dsi_ctrl);
+		rc = dsi_ctrl_post_cmd_transfer(dsi_ctrl);
 	}
+
+	return rc;
+}
+
+/**
+ * dsi_ctrl_transfer_abort() - Drop a batch which failed before being sent
+ * @dsi_ctrl:                 DSI controller handle.
+ * @flags:                    Controller flags of the failed command
+ */
+void dsi_ctrl_transfer_abort(struct dsi_ctrl *dsi_ctrl, u32 flags)
+{
+	if (!dsi_ctrl)
+		return;
+
+	dsi_ctrl->pending_cmd_flags = flags;
+
+	mutex_lock(&dsi_ctrl->ctrl_lock);
+	dsi_ctrl->cmd_len = 0;
+	if (dsi_ctrl->hw.reset_trig_ctrl)
+		dsi_ctrl->hw.ops.reset_trig_ctrl(&dsi_ctrl->hw,
+				&dsi_ctrl->host_config.common_config);
+	mutex_unlock(&dsi_ctrl->ctrl_lock);
+
+	dsi_ctrl_transfer_cleanup(dsi_ctrl);
 }
 
 /**

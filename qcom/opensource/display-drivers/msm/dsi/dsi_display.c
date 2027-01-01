@@ -913,6 +913,9 @@ static void dsi_display_set_cmd_tx_ctrl_flags(struct dsi_display *display,
 				flags |= DSI_CTRL_CMD_ASYNC_WAIT;
 	}
 
+	if (cmd->ctrl_flags & DSI_CTRL_CMD_CHECK_DONE)
+		flags &= ~DSI_CTRL_CMD_ASYNC_WAIT;
+
 	cmd->ctrl_flags |= flags;
 }
 
@@ -3564,6 +3567,7 @@ static int dsi_display_broadcast_cmd(struct dsi_display *display, struct dsi_cmd
 		bool do_peripheral_flush)
 {
 	int rc = 0;
+	int done_rc = 0, wait_rc;
 	struct dsi_display_ctrl *ctrl, *m_ctrl;
 	int i;
 	u32 flags = 0;
@@ -3586,9 +3590,8 @@ static int dsi_display_broadcast_cmd(struct dsi_display *display, struct dsi_cmd
 		if (rc) {
 			DSI_ERR("[%s] prepare for cmd transfer failed,rc=%d\n",
 				   display->name, rc);
-			if (ctrl != m_ctrl)
-				dsi_ctrl_transfer_unprepare(m_ctrl->ctrl, flags |
-						DSI_CTRL_CMD_BROADCAST_MASTER);
+			while (i--)
+				dsi_ctrl_transfer_abort(display->ctrl[i].ctrl, cmd->ctrl_flags);
 			return rc;
 		}
 	}
@@ -3635,8 +3638,17 @@ error:
 		flags = cmd->ctrl_flags;
 		if (ctrl == m_ctrl)
 			flags |= DSI_CTRL_CMD_BROADCAST_MASTER;
-		dsi_ctrl_transfer_unprepare(ctrl->ctrl, flags);
+		if (rc) {
+			dsi_ctrl_transfer_abort(ctrl->ctrl, flags);
+			continue;
+		}
+		wait_rc = dsi_ctrl_transfer_unprepare(ctrl->ctrl, flags);
+		if (wait_rc)
+			done_rc = wait_rc;
 	}
+
+	if (!rc && (cmd->ctrl_flags & DSI_CTRL_CMD_CHECK_DONE))
+		rc = done_rc;
 
 	return rc;
 }
@@ -3725,7 +3737,7 @@ int dsi_host_transfer_sub(struct mipi_dsi_host *host, struct dsi_cmd_desc *cmd,
 				ctrl->ctrl->cmd_len = 0;
 			}
 		}
-		return 0;
+		return (cmd->ctrl_flags & DSI_CTRL_CMD_CHECK_DONE) ? -EBUSY : 0;
 	}
 
 	rc = dsi_display_wake_up(display);
@@ -3768,7 +3780,16 @@ int dsi_host_transfer_sub(struct mipi_dsi_host *host, struct dsi_cmd_desc *cmd,
 		if (rc)
 			DSI_ERR("[%s] cmd transfer failed, rc=%d\n", display->name, rc);
 
-		dsi_ctrl_transfer_unprepare(display->ctrl[idx].ctrl, cmd->ctrl_flags);
+		/* reads return their length in rc and still need the normal cleanup */
+		if (rc && !(cmd->ctrl_flags & DSI_CTRL_CMD_READ)) {
+			dsi_ctrl_transfer_abort(display->ctrl[idx].ctrl, cmd->ctrl_flags);
+		} else {
+			int wait_rc = dsi_ctrl_transfer_unprepare(display->ctrl[idx].ctrl,
+					cmd->ctrl_flags);
+
+			if (cmd->ctrl_flags & DSI_CTRL_CMD_CHECK_DONE)
+				rc = wait_rc;
+		}
 	}
 
 error:

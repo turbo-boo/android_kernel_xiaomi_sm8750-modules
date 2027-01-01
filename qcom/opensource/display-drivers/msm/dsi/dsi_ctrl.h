@@ -37,6 +37,7 @@
  * @DSI_CTRL_CMD_SUBLINK0: Send the command in splitlink sublink0 only.
  * @DSI_CTRL_CMD_SUBLINK1: Send the command in splitlink sublink1 only.
  * @DSI_CTRL_CMD_MULTI_DMA_BURST: Send multiple commands in one HS burst.
+ * @DSI_CTRL_CMD_CHECK_DONE: Wait synchronously and report a DMA timeout.
  */
 #define DSI_CTRL_CMD_READ              BIT(0)
 #define DSI_CTRL_CMD_BROADCAST         BIT(1)
@@ -51,6 +52,7 @@
 #define DSI_CTRL_CMD_SUBLINK0          BIT(10)
 #define DSI_CTRL_CMD_SUBLINK1          BIT(11)
 #define DSI_CTRL_CMD_MULTI_DMA_BURST   BIT(12)
+#define DSI_CTRL_CMD_CHECK_DONE        BIT(13)
 
 /* DSI embedded mode fifo size
  * If the command is greater than the maximum size in bytes it is sent in non-embedded mode.
@@ -659,8 +661,16 @@ int dsi_ctrl_cmd_transfer(struct dsi_ctrl *dsi_ctrl, struct dsi_cmd_desc *cmd,
  * resources. Depending on the controller flags, this check is either
  * scheduled on the same thread or queued.
  *
+ * Return: -ETIMEDOUT if a synchronous DMA transfer did not complete.
  */
-void dsi_ctrl_transfer_unprepare(struct dsi_ctrl *dsi_ctrl, u32 flags);
+int dsi_ctrl_transfer_unprepare(struct dsi_ctrl *dsi_ctrl, u32 flags);
+
+/**
+ * dsi_ctrl_transfer_abort() - Drop a batch which failed before being sent
+ * @dsi_ctrl:                 DSI controller handle.
+ * @flags:                    Controller flags of the failed command
+ */
+void dsi_ctrl_transfer_abort(struct dsi_ctrl *dsi_ctrl, u32 flags);
 
 /**
  * dsi_ctrl_cmd_tx_trigger() - Trigger a deferred command.
